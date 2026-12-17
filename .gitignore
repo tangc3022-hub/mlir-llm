@@ -1,0 +1,17 @@
+# Reference repositories
+transformers/
+mlir-tensorrt/
+
+# Build & CMake artifacts
+build/
+install/
+.cache.cpm/
+compile_commands.json
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/

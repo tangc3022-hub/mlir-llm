@@ -1,0 +1,207 @@
+"""Bridge to Hugging Face Transformers native `decompose_for_generation` API.
+
+Strictly aligns stage boundaries with `transformers.exporters.utils.decompose_for_generation`
+(Transformers v5+):
+  - Text-only models: `prefill`, `decode`
+  - Multimodal models: `<modality>_encoder` (1..N), optional `multi_modal_projector` /
+    `connector`, `language_model` (role=`prefill`), `lm_head`, `decode`
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..config import FFNKind, LayerSpec, MixerKind, StageRole, StateSpec
+
+_PROJECTOR_NAMES = {
+    "multi_modal_projector",
+    "projector",
+    "connector",
+    "embed_vision",
+    "embed_audio",
+}
+
+
+@dataclass
+class StageComponent:
+    """One decomposed stage returned by Transformers `decompose_for_generation`."""
+
+    name: str
+    role: StageRole
+    module: Any
+    sample_inputs: dict[str, Any]
+    modality: str | None = None
+
+
+def infer_stage_role(component_name: str) -> tuple[StageRole, str | None]:
+    """Maps a Transformers `decompose_for_generation` component key to `#llm.role`."""
+    if component_name in ("prefill", "language_model"):
+        return StageRole.PREFILL, None
+    if component_name == "decode":
+        return StageRole.DECODE, None
+    if component_name == "lm_head":
+        return StageRole.LM_HEAD, None
+    if component_name in _PROJECTOR_NAMES or component_name.endswith("_projector"):
+        return StageRole.PROJECTOR, None
+    if component_name.endswith("_encoder"):
+        modality = component_name.removesuffix("_encoder")
+        return StageRole.MODALITY_ENCODER, modality
+    raise ValueError(
+        f"Unrecognized Transformers generation component name: {component_name!r}"
+    )
+
+
+def decompose_transformers_model(
+    model: Any,
+    sample_inputs: dict[str, Any],
+    *,
+    generation_config: Any = None,
+    multi_token_decode: bool = False,
+) -> list[StageComponent]:
+    """Calls `transformers.exporters.utils.decompose_for_generation` and wraps stages."""
+    try:
+        from transformers.exporters.utils import decompose_for_generation
+    except ImportError as exc:
+        raise RuntimeError(
+            "Hugging Face Transformers >= 5.x with `transformers.exporters.utils."
+            "decompose_for_generation` is required to decompose models."
+        ) from exc
+
+    raw_components = decompose_for_generation(
+        model,
+        sample_inputs,
+        generation_config=generation_config,
+        multi_token_decode=multi_token_decode,
+    )
+
+    stages: list[StageComponent] = []
+    for name, (submodel, subinputs) in raw_components.items():
+        role, modality = infer_stage_role(name)
+        stages.append(
+            StageComponent(
+                name=name,
+                role=role,
+                module=submodel,
+                sample_inputs=dict(subinputs),
+                modality=modality,
+            )
+        )
+    return stages
+
+
+def infer_state_table_from_config(
+    hf_config: Any,
+    *,
+    dtype: str = "bf16",
+) -> list[LayerSpec]:
+    """Derives the per-layer heterogeneous `LayerSpec` + `StateSpec` list from a HF config.
+
+    Handles dense attention, GQA, sliding-window, MLA, MoE, and hybrid linear-attention
+    configs (via `layer_types` if present on `hf_config` or `hf_config.text_config`).
+    """
+    text_cfg = getattr(hf_config, "text_config", hf_config)
+    num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
+    num_heads = int(getattr(text_cfg, "num_attention_heads", 1))
+    num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", num_heads))
+    hidden_size = int(getattr(text_cfg, "hidden_size", 0))
+    head_dim = int(getattr(text_cfg, "head_dim", hidden_size // max(num_heads, 1)))
+    sliding_window = getattr(text_cfg, "sliding_window", None)
+    kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
+    layer_types = getattr(text_cfg, "layer_types", None)
+
+    num_experts = getattr(text_cfg, "num_experts", None) or getattr(
+        text_cfg, "num_local_experts", None
+    )
+    has_shared_expert = bool(
+        getattr(text_cfg, "shared_expert_intermediate_size", None)
+        or getattr(text_cfg, "n_shared_experts", None)
+    )
+    default_ffn = (
+        FFNKind.SHARED_PLUS_ROUTED_MOE
+        if (num_experts and has_shared_expert)
+        else (FFNKind.ROUTED_MOE if num_experts else FFNKind.DENSE_MLP)
+    )
+
+    layers: list[LayerSpec] = []
+    for idx in range(num_layers):
+        ltype = layer_types[idx] if (layer_types and idx < len(layer_types)) else None
+        if ltype in ("linear_attention", "gdn", "gated_delta_net"):
+            linear_heads = int(
+                getattr(text_cfg, "linear_num_value_heads", num_kv_heads)
+            )
+            linear_k_dim = int(getattr(text_cfg, "linear_key_head_dim", head_dim))
+            linear_v_dim = int(getattr(text_cfg, "linear_value_head_dim", head_dim))
+            conv_kernel = int(getattr(text_cfg, "linear_conv_kernel_dim", 4))
+            states = (
+                StateSpec(
+                    layer_index=idx,
+                    kind="recurrent_state",
+                    mode="gdn",
+                    shape=(linear_heads, linear_k_dim, linear_v_dim),
+                    dtype="f32",
+                ),
+                StateSpec(
+                    layer_index=idx,
+                    kind="conv_state",
+                    kernel_size=conv_kernel,
+                    channels=hidden_size,
+                    dtype=dtype,
+                ),
+            )
+            layers.append(
+                LayerSpec(index=idx, mixer=MixerKind.GDN, ffn_kind=default_ffn, states=states)
+            )
+        elif ltype == "sliding_attention" or (
+            ltype is None and sliding_window is not None
+        ):
+            states = (
+                StateSpec(
+                    layer_index=idx,
+                    kind="kv_cache",
+                    mode="sliding_window",
+                    heads=num_kv_heads,
+                    head_dim=head_dim,
+                    dtype=dtype,
+                    window_size=int(sliding_window) if sliding_window else None,
+                ),
+            )
+            layers.append(
+                LayerSpec(
+                    index=idx,
+                    mixer=MixerKind.SLIDING_WINDOW,
+                    ffn_kind=default_ffn,
+                    states=states,
+                )
+            )
+        elif kv_lora_rank is not None:
+            states = (
+                StateSpec(
+                    layer_index=idx,
+                    kind="kv_cache",
+                    mode="mla",
+                    heads=num_kv_heads,
+                    head_dim=head_dim,
+                    dtype=dtype,
+                    kv_lora_rank=int(kv_lora_rank),
+                ),
+            )
+            layers.append(
+                LayerSpec(index=idx, mixer=MixerKind.MLA, ffn_kind=default_ffn, states=states)
+            )
+        else:
+            mixer = MixerKind.GQA if num_kv_heads != num_heads else MixerKind.DENSE_ATTN
+            states = (
+                StateSpec(
+                    layer_index=idx,
+                    kind="kv_cache",
+                    mode="dense",
+                    heads=num_kv_heads,
+                    head_dim=head_dim,
+                    dtype=dtype,
+                ),
+            )
+            layers.append(
+                LayerSpec(index=idx, mixer=mixer, ffn_kind=default_ffn, states=states)
+            )
+    return layers

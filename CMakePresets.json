@@ -1,0 +1,55 @@
+{
+  "version": 6,
+  "include": [],
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/install",
+        "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "${sourceDir}/DependencyProvider.cmake",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "MLIR_LLM_ENABLE_TESTING": "ON",
+        "MLIR_LLM_ENABLE_TORCH": "OFF",
+        "MLIR_LLM_ENABLE_PYTHON": "OFF"
+      }
+    },
+    {
+      "name": "default",
+      "inherits": "base"
+    },
+    {
+      "name": "local-llvm",
+      "displayName": "Local LLVM/MLIR Install",
+      "inherits": "base",
+      "cacheVariables": {
+        "MLIR_LLM_PREBUILT_LLVM_INSTALL_DIR": "${sourceDir}/../llvm-project/install"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "local-llvm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "local-llvm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "with-torch-mlir",
+      "displayName": "Local LLVM/MLIR + Torch-MLIR C++ Integration",
+      "inherits": "local-llvm",
+      "cacheVariables": {
+        "MLIR_LLM_ENABLE_TORCH": "ON"
+      }
+    }
+  ]
+}
