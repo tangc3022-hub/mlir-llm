@@ -123,6 +123,11 @@ LogicalResult mlir::llm::exportLLMManifestToJSON(Operation *op,
         j.object([&] {
           j.attribute("name", stage.getSymName());
           j.attribute("role", stringifyStageRole(stage.getRole()));
+          if (auto modAttr = stage->getAttrOfType<StringAttr>("modality"))
+            j.attribute("modality", modAttr.getValue());
+          if (auto mergeAttr =
+                  stage->getAttrOfType<IntegerAttr>("grid_merge_factor"))
+            j.attribute("grid_merge_factor", mergeAttr.getInt());
           j.attributeArray("inputs", [&] {
             for (unsigned i = 0, e = stage.getNumArguments(); i < e; ++i) {
               j.object([&] {

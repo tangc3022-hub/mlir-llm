@@ -98,6 +98,29 @@ def decompose_transformers_model(
         multi_token_decode=multi_token_decode,
     )
 
+    # Some VLMs (e.g. Qwen3-VL) run the vision tower during generate() prefill
+    # preparation before the captured top-level forward(), so decompose_multimodal
+    # may omit `<modality>_encoder` even when pixel_values/audio_features were supplied.
+    # Recover any present modal encoder via Transformers' canonical accessor so the
+    # exported llm.model always has a complete end-to-end multimodal pipeline.
+    if "language_model" in raw_components:
+        from transformers.exporters.utils import _find_multimodal_submodules
+
+        discovered = _find_multimodal_submodules(model)
+        recovered: dict[str, tuple[Any, dict[str, Any]]] = {}
+        for mod_name, input_keys in (
+            ("image_encoder", ("pixel_values", "image_grid_thw")),
+            ("audio_encoder", ("input_features", "audio_features")),
+        ):
+            if mod_name in discovered and mod_name not in raw_components:
+                if any(k in sample_inputs for k in input_keys):
+                    enc_inputs = {
+                        k: sample_inputs[k] for k in input_keys if k in sample_inputs
+                    }
+                    recovered[mod_name] = (discovered[mod_name], enc_inputs)
+        if recovered:
+            raw_components = {**recovered, **raw_components}
+
     stages: list[StageComponent] = []
     for name, (submodel, subinputs) in raw_components.items():
         role, modality = infer_stage_role(name)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import LLMExportConfig, LayerSpec
+from .config import LLMExportConfig, LayerSpec, StageRole
 from .frontend.torch_mlir_bridge import TorchMLIRImportOptions, TorchMLIRImporter
 from .frontend.transformers_bridge import (
     build_weights_index,
@@ -16,12 +16,21 @@ from .frontend.transformers_bridge import (
     infer_state_table_from_config,
     mlir_dtype_from_str,
 )
-from .ir.builder import LLMModelIRBuilder, LayerIRSubgraphs, StageIRArtifact
+from .ir.builder import (
+    LLMModelIRBuilder,
+    LayerIRSubgraphs,
+    StageIRArtifact,
+    VisionBlockIRSubgraph,
+    VisionEncoderIRPayload,
+)
 from .passes.interception import InterceptionPlan, default_interception_plan
 
 
 def _make_qkv_wrapper(attn_module: Any) -> Any:
     import torch
+
+    has_qk_norm = hasattr(attn_module, "q_norm") and hasattr(attn_module, "k_norm")
+    head_dim = getattr(attn_module, "head_dim", None)
 
     class _QKVProj(torch.nn.Module):
         def __init__(self, attn: Any) -> None:
@@ -29,9 +38,19 @@ def _make_qkv_wrapper(attn_module: Any) -> Any:
             self.q_proj = attn.q_proj
             self.k_proj = attn.k_proj
             self.v_proj = attn.v_proj
+            if has_qk_norm:
+                self.q_norm = attn.q_norm
+                self.k_norm = attn.k_norm
 
         def forward(self, x: torch.Tensor):
-            return self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            q = self.q_proj(x)
+            k = self.k_proj(x)
+            v = self.v_proj(x)
+            if has_qk_norm:
+                seq = x.shape[0]
+                q = self.q_norm(q.view(seq, -1, head_dim)).view(seq, -1)
+                k = self.k_norm(k.view(seq, -1, head_dim)).view(seq, -1)
+            return q, k, v
 
     return _QKVProj(attn_module)
 
@@ -62,9 +81,75 @@ def _make_mlp_residual_wrapper(mlp_module: Any) -> Any:
             self.act_fn = mlp.act_fn
 
         def forward(self, x: torch.Tensor, residual: torch.Tensor):
-            return residual + self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+            return residual + self.down_proj(
+                self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+            )
 
     return _MLPResidual(mlp_module)
+
+
+def _make_multimodal_merge_wrapper(image_token_id: int) -> Any:
+    import torch
+
+    class _MultimodalTokenMerge(torch.nn.Module):
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            text_embeds: torch.Tensor,
+            modality_embeds: torch.Tensor,
+        ) -> torch.Tensor:
+            mask = (input_ids == image_token_id).unsqueeze(-1).expand_as(text_embeds)
+            return text_embeds.masked_scatter(mask, modality_embeds)
+
+    return _MultimodalTokenMerge()
+
+
+def _make_vision_block_wrapper(vis_block: Any, num_heads: int, head_dim: int) -> Any:
+    import torch
+    import torch.nn.functional as F
+
+    class _VisionBlock(torch.nn.Module):
+        def __init__(self, blk: Any) -> None:
+            super().__init__()
+            self.norm1 = blk.norm1
+            self.attn = blk.attn
+            self.norm2 = blk.norm2
+            self.mlp = blk.mlp
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            seq = hidden_states.shape[0]
+            h = self.norm1(hidden_states)
+            qkv = self.attn.qkv(h).view(seq, 3, num_heads, head_dim)
+            q = qkv[:, 0].transpose(0, 1).unsqueeze(0)
+            k = qkv[:, 1].transpose(0, 1).unsqueeze(0)
+            v = qkv[:, 2].transpose(0, 1).unsqueeze(0)
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+            attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(seq, num_heads * head_dim)
+            hidden_states = hidden_states + self.attn.proj(attn_out)
+            hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+            return hidden_states
+
+    return _VisionBlock(vis_block)
+
+
+def _resolve_lm_weight_prefix(weights_index: dict[str, Any]) -> str:
+    keys = weights_index.get("weights", {})
+    if "model.language_model.embed_tokens.weight" in keys:
+        return "model.language_model"
+    return "model"
+
+
+def _resolve_mrope_spec(text_cfg: Any) -> tuple[int, tuple[int, ...] | None, bool]:
+    rope_scaling = getattr(text_cfg, "rope_scaling", None) or getattr(
+        text_cfg, "rope_parameters", None
+    )
+    if isinstance(rope_scaling, dict) and rope_scaling.get("mrope_section"):
+        section = tuple(int(x) for x in rope_scaling["mrope_section"])
+        interleaved = bool(rope_scaling.get("mrope_interleaved", False))
+        return 3, section, interleaved
+    if getattr(text_cfg, "use_mrope", False):
+        return 3, (16, 24, 24), False
+    return 1, None, False
 
 
 @dataclass
@@ -97,18 +182,7 @@ class LLMExportResult:
 
 
 class LLMExporter:
-    """Exports a Hugging Face Transformers model to nested `llm` + `torch` Dialect MLIR.
-
-    Pipeline:
-      1. `transformers.exporters.utils.decompose_for_generation` -> stage submodels.
-      2. Inspect model config -> per-layer heterogeneous `StateSpec` table.
-      3. Intercept high-level LLM boundaries (`llm.layer`, `llm.rms_norm`, `llm.rope`,
-         `llm.attention`, `llm.state_update`, `llm.embedding`, `llm.token_select`).
-      4. Convert intra-layer PyTorch computation graphs (Q/K/V projections, O-proj +
-         residual, MLP + residual, `lm_head`) via `torch-mlir` (`FxImporter.import_stateless_graph`)
-         into nested `torch.aten.*` IR with external `llm.weight_ref` bindings.
-      5. Assemble `llm.model` + `llm.pipeline` + `llm_manifest.json` + `weights_index.json`.
-    """
+    """Exports a Hugging Face Transformers model (LLM or VLM) to nested `llm` + `torch` MLIR."""
 
     def __init__(
         self,
@@ -125,6 +199,145 @@ class LLMExporter:
             TorchMLIRImportOptions(output_type=self.config.torch_mlir_output_type)
         )
 
+    def _export_vision_encoder_stage(
+        self,
+        comp: Any,
+        *,
+        hf_config: Any,
+    ) -> StageIRArtifact:
+        import torch
+
+        vis_mod = comp.module
+        vis_cfg = getattr(hf_config, "vision_config", None) or getattr(vis_mod, "config", None)
+        vis_hidden = int(getattr(vis_cfg, "hidden_size", 1024))
+        out_hidden = int(getattr(vis_cfg, "out_hidden_size", vis_hidden))
+        num_heads = int(getattr(vis_cfg, "num_heads", 16))
+        head_dim = vis_hidden // num_heads
+        merge_factor = int(getattr(vis_cfg, "spatial_merge_size", 2))
+        in_channels = int(getattr(vis_cfg, "in_channels", 3))
+        patch_size = int(getattr(vis_cfg, "patch_size", 16))
+        temporal_patch = int(getattr(vis_cfg, "temporal_patch_size", 2))
+        pixel_dim = in_channels * temporal_patch * patch_size * patch_size
+
+        first_param = next(vis_mod.parameters())
+        pt_dtype = first_param.dtype
+        mlir_dtype = mlir_dtype_from_str(pt_dtype)
+
+        pv = torch.zeros((16, pixel_dim), dtype=pt_dtype)
+        n_patches = torch.export.Dim("num_patches", min=4, max=65536)
+        pe_frag = self.torch_mlir_importer.import_stateless_module(
+            vis_mod.patch_embed,
+            (pv,),
+            dynamic_shapes={"hidden_states": {0: n_patches}},
+            func_name="vis_patch_embed",
+            cache_key=("vis_patch_embed", pixel_dim, vis_hidden, str(pt_dtype)),
+        )
+
+        vh = torch.zeros((16, vis_hidden), dtype=pt_dtype)
+        blocks: list[VisionBlockIRSubgraph] = []
+        for idx, blk_mod in enumerate(vis_mod.blocks):
+            blk_wrapper = _make_vision_block_wrapper(blk_mod, num_heads, head_dim)
+            blk_key = (
+                "vis_block",
+                vis_hidden,
+                num_heads,
+                tuple(tuple(p.shape) for _, p in blk_wrapper.named_parameters()),
+                str(pt_dtype),
+            )
+            blk_frag = self.torch_mlir_importer.import_stateless_module(
+                blk_wrapper,
+                (vh,),
+                dynamic_shapes={"hidden_states": {0: n_patches}},
+                func_name=f"vis_block_{idx}",
+                cache_key=blk_key,
+            )
+            blocks.append(
+                VisionBlockIRSubgraph(
+                    index=idx,
+                    block_fragment=blk_frag,
+                    param_prefix=f"model.visual.blocks.{idx}",
+                )
+            )
+
+        merge_unit = merge_factor * merge_factor
+        merger_dim = torch.export.Dim("num_merged", min=1, max=16384)
+        merger_frag = self.torch_mlir_importer.import_stateless_module(
+            vis_mod.merger,
+            (vh,),
+            dynamic_shapes={"x": {0: merge_unit * merger_dim}},
+            func_name="vis_merger",
+            cache_key=("vis_merger", vis_hidden, out_hidden, merge_unit, str(pt_dtype)),
+        )
+
+        payload = VisionEncoderIRPayload(
+            patch_embed_fragment=pe_frag,
+            patch_embed_prefix="model.visual.patch_embed",
+            blocks=blocks,
+            merger_fragment=merger_frag,
+            merger_prefix="model.visual.merger",
+            pixel_input_dim=pixel_dim,
+            vision_hidden_size=vis_hidden,
+            out_hidden_size=out_hidden,
+            grid_merge_factor=merge_factor,
+            dtype=mlir_dtype,
+        )
+        return StageIRArtifact(
+            name=comp.name,
+            role=comp.role,
+            modality=comp.modality or "image",
+            grid_merge_factor=merge_factor,
+            vision_payload=payload,
+        )
+
+    def _export_lm_head_stage(
+        self,
+        comp: Any,
+        *,
+        hf_config: Any,
+        weights_index: dict[str, Any],
+    ) -> StageIRArtifact:
+        import torch
+
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        hidden_size = int(getattr(text_cfg, "hidden_size", 0))
+        max_ctx = max(p.max_context_len for p in self.config.profiles)
+        lm_head = comp.module
+        pt_dtype = lm_head.weight.dtype
+        mlir_dtype = mlir_dtype_from_str(pt_dtype)
+
+        sample_h = torch.zeros((4, hidden_size), dtype=pt_dtype)
+        seq_dim = torch.export.Dim("seq", min=1, max=max_ctx)
+        lm_prefix = _resolve_lm_weight_prefix(weights_index)
+        lm_head_key = (
+            "lm_head.weight"
+            if "lm_head.weight" in weights_index.get("weights", {})
+            else f"{lm_prefix}.embed_tokens.weight"
+        )
+        lm_head_frag = self.torch_mlir_importer.import_stateless_module(
+            lm_head,
+            (sample_h,),
+            dynamic_shapes={"input": {0: seq_dim}},
+            func_name="lm_head",
+            cache_key=("lm_head", tuple(lm_head.weight.shape), str(pt_dtype)),
+        )
+        return StageIRArtifact(
+            name=comp.name,
+            role=comp.role,
+            lm_head_fragment=lm_head_frag,
+            lm_head_weight_key=lm_head_key,
+            hidden_dtype=mlir_dtype,
+        )
+
+    def _resolve_language_backbone_and_head(self, module: Any) -> tuple[Any, Any | None]:
+        if hasattr(module, "layers"):
+            return module, None
+        inner = getattr(module, "model", module)
+        if hasattr(inner, "language_model") and hasattr(inner.language_model, "layers"):
+            return inner.language_model, getattr(module, "lm_head", None)
+        if hasattr(inner, "layers"):
+            return inner, getattr(module, "lm_head", None)
+        return module, getattr(module, "lm_head", None)
+
     def _export_structured_causal_stage(
         self,
         comp: Any,
@@ -132,6 +345,8 @@ class LLMExporter:
         layers: list[LayerSpec],
         hf_config: Any,
         weights_index: dict[str, Any],
+        has_separate_lm_head: bool,
+        has_modality_encoder: bool,
     ) -> StageIRArtifact:
         import torch
 
@@ -140,11 +355,12 @@ class LLMExporter:
         rms_eps = float(getattr(text_cfg, "rms_norm_eps", 1e-6))
         max_ctx = max(p.max_context_len for p in self.config.profiles)
 
-        backbone = getattr(comp.module, "model", comp.module)
-        lm_head = getattr(comp.module, "lm_head", None)
-        first_param = next(comp.module.parameters())
+        backbone, lm_head = self._resolve_language_backbone_and_head(comp.module)
+        first_param = next(backbone.parameters())
         pt_dtype = first_param.dtype
         mlir_dtype = mlir_dtype_from_str(pt_dtype)
+        lm_prefix = _resolve_lm_weight_prefix(weights_index)
+        pos_dims, mrope_section, mrope_interleaved = _resolve_mrope_spec(text_cfg)
 
         sample_h = torch.zeros((4, hidden_size), dtype=pt_dtype)
         seq_dim = torch.export.Dim("seq", min=1, max=max_ctx)
@@ -159,6 +375,7 @@ class LLMExporter:
             qkv_key = (
                 "qkv",
                 tuple(tuple(p.shape) for _, p in qkv_wrapper.named_parameters()),
+                hasattr(attn_mod, "q_norm"),
                 str(pt_dtype),
             )
             qkv_frag = self.torch_mlir_importer.import_stateless_module(
@@ -204,29 +421,54 @@ class LLMExporter:
                 LayerIRSubgraphs(
                     layer_spec=layer_spec,
                     qkv_fragment=qkv_frag,
-                    qkv_param_prefix=f"model.layers.{idx}.self_attn",
+                    qkv_param_prefix=f"{lm_prefix}.layers.{idx}.self_attn",
                     o_proj_fragment=oproj_frag,
-                    o_proj_param_prefix=f"model.layers.{idx}.self_attn",
+                    o_proj_param_prefix=f"{lm_prefix}.layers.{idx}.self_attn",
                     mlp_fragment=mlp_frag,
-                    mlp_param_prefix=f"model.layers.{idx}.mlp",
-                    input_norm_key=f"model.layers.{idx}.input_layernorm.weight",
-                    post_attn_norm_key=f"model.layers.{idx}.post_attention_layernorm.weight",
+                    mlp_param_prefix=f"{lm_prefix}.layers.{idx}.mlp",
+                    input_norm_key=f"{lm_prefix}.layers.{idx}.input_layernorm.weight",
+                    post_attn_norm_key=f"{lm_prefix}.layers.{idx}.post_attention_layernorm.weight",
                     rms_norm_eps=rms_eps,
                 )
             )
 
+        accepts_modality = comp.role == StageRole.PREFILL and has_modality_encoder
+        mm_merge_frag = None
+        if accepts_modality:
+            image_token_id = int(getattr(hf_config, "image_token_id", 151655))
+            mm_wrapper = _make_multimodal_merge_wrapper(image_token_id)
+            sample_ids = torch.zeros((4,), dtype=torch.int64)
+            mm_seq = torch.export.Dim("mm_tokens", min=1, max=max_ctx)
+            sample_mm = torch.zeros((2, hidden_size), dtype=pt_dtype)
+            mm_merge_frag = self.torch_mlir_importer.import_stateless_module(
+                mm_wrapper,
+                (sample_ids, sample_h, sample_mm),
+                dynamic_shapes={
+                    "input_ids": {0: seq_dim},
+                    "text_embeds": {0: seq_dim},
+                    "modality_embeds": {0: mm_seq},
+                },
+                func_name="multimodal_token_merge",
+                cache_key=("mm_merge", image_token_id, hidden_size, str(pt_dtype)),
+            )
+
+        outputs_hidden = (
+            comp.role == StageRole.PREFILL and (has_separate_lm_head or lm_head is None)
+        )
+        lm_head_frag = None
         lm_head_key = (
             "lm_head.weight"
             if "lm_head.weight" in weights_index.get("weights", {})
-            else "model.embed_tokens.weight"
+            else f"{lm_prefix}.embed_tokens.weight"
         )
-        lm_head_frag = self.torch_mlir_importer.import_stateless_module(
-            lm_head,
-            (sample_h,),
-            dynamic_shapes={"input": {0: seq_dim}},
-            func_name=f"{comp.name}_lm_head",
-            cache_key=("lm_head", tuple(lm_head.weight.shape), str(pt_dtype)),
-        )
+        if not outputs_hidden and lm_head is not None:
+            lm_head_frag = self.torch_mlir_importer.import_stateless_module(
+                lm_head,
+                (sample_h,),
+                dynamic_shapes={"input": {0: seq_dim}},
+                func_name=f"{comp.name}_lm_head",
+                cache_key=("lm_head", tuple(lm_head.weight.shape), str(pt_dtype)),
+            )
 
         return StageIRArtifact(
             name=comp.name,
@@ -235,11 +477,16 @@ class LLMExporter:
             layer_subgraphs=layer_subgraphs,
             lm_head_fragment=lm_head_frag,
             lm_head_weight_key=lm_head_key,
-            embed_weight_key="model.embed_tokens.weight",
-            final_norm_key="model.norm.weight",
+            embed_weight_key=f"{lm_prefix}.embed_tokens.weight",
+            final_norm_key=f"{lm_prefix}.norm.weight",
             final_norm_eps=rms_eps,
             hidden_dtype=mlir_dtype,
-            position_dims=3 if getattr(text_cfg, "use_mrope", False) else 1,
+            position_dims=pos_dims,
+            mrope_section=mrope_section,
+            mrope_interleaved=mrope_interleaved,
+            accepts_modality_embeds=accepts_modality,
+            modality_merge_fragment=mm_merge_frag,
+            outputs_hidden_states=outputs_hidden,
         )
 
     def export_for_generation(
@@ -273,6 +520,11 @@ class LLMExporter:
             multi_token_decode=self.config.multi_token_decode,
         )
 
+        has_separate_lm_head = any(c.role == StageRole.LM_HEAD for c in components)
+        has_modality_encoder = any(
+            c.role == StageRole.MODALITY_ENCODER for c in components
+        )
+
         builder = LLMModelIRBuilder(
             self.config,
             vocab_size=vocab_size,
@@ -281,17 +533,30 @@ class LLMExporter:
         )
 
         for comp in components:
-            backbone = getattr(comp.module, "model", comp.module)
             if (
-                self.config.preserve_layer_regions
-                and hasattr(backbone, "layers")
-                and getattr(comp.module, "lm_head", None) is not None
+                comp.role == StageRole.MODALITY_ENCODER
+                and hasattr(comp.module, "blocks")
+                and hasattr(comp.module, "patch_embed")
+                and hasattr(comp.module, "merger")
+            ):
+                stage_artifact = self._export_vision_encoder_stage(
+                    comp, hf_config=hf_config
+                )
+            elif comp.role == StageRole.LM_HEAD:
+                stage_artifact = self._export_lm_head_stage(
+                    comp, hf_config=hf_config, weights_index=weights_index
+                )
+            elif self.config.preserve_layer_regions and comp.role in (
+                StageRole.PREFILL,
+                StageRole.DECODE,
             ):
                 stage_artifact = self._export_structured_causal_stage(
                     comp,
                     layers=layers,
                     hf_config=hf_config,
                     weights_index=weights_index,
+                    has_separate_lm_head=has_separate_lm_head,
+                    has_modality_encoder=has_modality_encoder,
                 )
             else:
                 torch_ir = self.torch_mlir_importer.export_and_import_module(
@@ -324,9 +589,14 @@ class LLMExporter:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="mlir-llm-export",
-        description="Export a Hugging Face Transformers model to nested `llm` + `torch` MLIR.",
+        description="Export a Hugging Face Transformers model (LLM or VLM) to nested `llm` + `torch` MLIR.",
     )
     parser.add_argument("--model", required=True, help="Hugging Face model ID or local path")
+    parser.add_argument(
+        "--model-name",
+        default=None,
+        help="Override the MLIR symbol name for llm.model",
+    )
     parser.add_argument(
         "--output-dir",
         required=True,
@@ -342,19 +612,47 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig
 
     pt_dtype = getattr(torch, args.dtype)
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=pt_dtype, use_kernels=False
-    )
-    model.eval()
-    sample_inputs = dict(tokenizer(args.prompt, return_tensors="pt"))
+    hf_config = AutoConfig.from_pretrained(args.model)
+    is_vlm = hasattr(hf_config, "vision_config") and hf_config.vision_config is not None
 
-    sanitized_name = (
-        Path(args.model).name.lower().replace("-", "_").replace(".", "_")
-    )
+    if is_vlm:
+        from PIL import Image
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(args.model)
+        model = AutoModelForImageTextToText.from_pretrained(
+            args.model, dtype=pt_dtype, use_kernels=False
+        )
+        model.eval()
+        image = Image.new("RGB", (64, 64), color=(128, 128, 128))
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": args.prompt},
+                ],
+            }
+        ]
+        text = processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        sample_inputs = dict(processor(text=[text], images=[image], return_tensors="pt"))
+    else:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model, dtype=pt_dtype, use_kernels=False
+        )
+        model.eval()
+        sample_inputs = dict(tokenizer(args.prompt, return_tensors="pt"))
+
+    raw_name = args.model_name or Path(args.model).name
+    sanitized_name = raw_name.lower().replace("-", "_").replace(".", "_")
     exporter = LLMExporter(LLMExportConfig(model_name=sanitized_name))
     result = exporter.export_for_generation(
         model, sample_inputs, model_path=args.model
