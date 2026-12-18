@@ -10,6 +10,7 @@ Strictly aligns stage boundaries with `transformers.exporters.utils.decompose_fo
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..config import FFNKind, LayerSpec, MixerKind, StageRole, StateSpec
@@ -21,6 +22,28 @@ _PROJECTOR_NAMES = {
     "embed_vision",
     "embed_audio",
 }
+
+_TORCH_DTYPE_TO_MLIR = {
+    "torch.bfloat16": "bf16",
+    "bfloat16": "bf16",
+    "BF16": "bf16",
+    "torch.float16": "f16",
+    "float16": "f16",
+    "F16": "f16",
+    "torch.float32": "f32",
+    "float32": "f32",
+    "F32": "f32",
+    "torch.int64": "si64",
+    "int64": "si64",
+    "I64": "si64",
+    "torch.int32": "si32",
+    "int32": "si32",
+    "I32": "si32",
+}
+
+
+def mlir_dtype_from_str(dtype_obj: Any, default: str = "bf16") -> str:
+    return _TORCH_DTYPE_TO_MLIR.get(str(dtype_obj), default)
 
 
 @dataclass
@@ -93,7 +116,7 @@ def decompose_transformers_model(
 def infer_state_table_from_config(
     hf_config: Any,
     *,
-    dtype: str = "bf16",
+    dtype: str | None = None,
 ) -> list[LayerSpec]:
     """Derives the per-layer heterogeneous `LayerSpec` + `StateSpec` list from a HF config.
 
@@ -101,12 +124,21 @@ def infer_state_table_from_config(
     configs (via `layer_types` if present on `hf_config` or `hf_config.text_config`).
     """
     text_cfg = getattr(hf_config, "text_config", hf_config)
+    resolved_dtype = dtype or mlir_dtype_from_str(
+        getattr(text_cfg, "dtype", None) or getattr(text_cfg, "torch_dtype", "bf16")
+    )
     num_layers = int(getattr(text_cfg, "num_hidden_layers", 0))
     num_heads = int(getattr(text_cfg, "num_attention_heads", 1))
     num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", num_heads))
     hidden_size = int(getattr(text_cfg, "hidden_size", 0))
     head_dim = int(getattr(text_cfg, "head_dim", hidden_size // max(num_heads, 1)))
     sliding_window = getattr(text_cfg, "sliding_window", None)
+    use_sliding_window = getattr(text_cfg, "use_sliding_window", None)
+    sliding_window_active = (
+        bool(use_sliding_window)
+        if use_sliding_window is not None
+        else (sliding_window is not None)
+    )
     kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
     layer_types = getattr(text_cfg, "layer_types", None)
 
@@ -146,15 +178,13 @@ def infer_state_table_from_config(
                     kind="conv_state",
                     kernel_size=conv_kernel,
                     channels=hidden_size,
-                    dtype=dtype,
+                    dtype=resolved_dtype,
                 ),
             )
             layers.append(
                 LayerSpec(index=idx, mixer=MixerKind.GDN, ffn_kind=default_ffn, states=states)
             )
-        elif ltype == "sliding_attention" or (
-            ltype is None and sliding_window is not None
-        ):
+        elif ltype == "sliding_attention" or (ltype is None and sliding_window_active):
             states = (
                 StateSpec(
                     layer_index=idx,
@@ -162,7 +192,7 @@ def infer_state_table_from_config(
                     mode="sliding_window",
                     heads=num_kv_heads,
                     head_dim=head_dim,
-                    dtype=dtype,
+                    dtype=resolved_dtype,
                     window_size=int(sliding_window) if sliding_window else None,
                 ),
             )
@@ -182,7 +212,7 @@ def infer_state_table_from_config(
                     mode="mla",
                     heads=num_kv_heads,
                     head_dim=head_dim,
-                    dtype=dtype,
+                    dtype=resolved_dtype,
                     kv_lora_rank=int(kv_lora_rank),
                 ),
             )
@@ -198,10 +228,52 @@ def infer_state_table_from_config(
                     mode="dense",
                     heads=num_kv_heads,
                     head_dim=head_dim,
-                    dtype=dtype,
+                    dtype=resolved_dtype,
                 ),
             )
             layers.append(
                 LayerSpec(index=idx, mixer=mixer, ffn_kind=default_ffn, states=states)
             )
     return layers
+
+
+def build_weights_index(
+    model: Any,
+    model_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Builds a zero-copy Safetensors external weight index (`weights_index.json`)."""
+    weights: dict[str, dict[str, Any]] = {}
+    shards: list[str] = []
+
+    if model_path is not None:
+        base = Path(model_path)
+        if base.is_dir():
+            st_files = sorted(base.glob("*.safetensors"))
+            if st_files:
+                from safetensors import safe_open
+
+                for st_file in st_files:
+                    shards.append(str(st_file))
+                    with safe_open(str(st_file), framework="pt", device="cpu") as f:
+                        for key in f.keys():
+                            sl = f.get_slice(key)
+                            weights[key] = {
+                                "shard": str(st_file),
+                                "shape": list(sl.get_shape()),
+                                "dtype": mlir_dtype_from_str(sl.get_dtype()),
+                            }
+
+    if not weights and model is not None:
+        for name, param in model.named_parameters():
+            weights[name] = {
+                "shard": "in_memory",
+                "shape": list(param.shape),
+                "dtype": mlir_dtype_from_str(param.dtype),
+            }
+
+    return {
+        "format": "safetensors",
+        "source_dir": str(model_path) if model_path is not None else "",
+        "shards": shards,
+        "weights": weights,
+    }

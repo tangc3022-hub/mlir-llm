@@ -5,6 +5,7 @@ mlir-tensorrt/
 # Build & CMake artifacts
 build/
 install/
+out/
 .cache.cpm/
 compile_commands.json
 
