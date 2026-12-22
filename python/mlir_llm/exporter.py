@@ -23,6 +23,7 @@ from .ir.builder import (
     VisionBlockIRSubgraph,
     VisionEncoderIRPayload,
 )
+from .passes.fx_to_llm import FXToLLMDialectConverter
 from .passes.interception import InterceptionPlan, default_interception_plan
 
 
@@ -489,6 +490,319 @@ class LLMExporter:
             outputs_hidden_states=outputs_hidden,
         )
 
+    def export_pytorch_module(
+        self,
+        module: Any,
+        example_args: tuple[Any, ...],
+        *,
+        dynamic_shapes: Any = None,
+        time_axis: int = 1,
+        vocab_size: int = 0,
+        hidden_size: int = 0,
+        model_path: str | Path | None = None,
+        strip_param_prefix: str = "",
+    ) -> LLMExportResult:
+        """Exports any cache-free PyTorch `nn.Module` via InferGen-style FX analysis + Torch-MLIR."""
+        import torch
+
+        ep = torch.export.export(
+            module,
+            example_args,
+            dynamic_shapes=dynamic_shapes,
+            strict=False,
+        )
+        converter = FXToLLMDialectConverter(self.config)
+        synthesized = converter.convert(
+            ep,
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            time_axis=time_axis,
+            strip_param_prefix=strip_param_prefix,
+        )
+        weights_index = build_weights_index(module, model_path=model_path)
+        manifest_json = (
+            json.dumps(synthesized.manifest, indent=2, ensure_ascii=False) + "\n"
+        )
+        return LLMExportResult(
+            mlir_ir=synthesized.mlir_ir,
+            manifest=synthesized.manifest,
+            manifest_json=manifest_json,
+            weights_index=weights_index,
+            stages=[],
+            layers=[],
+        )
+
+    def _export_multimodal_graph_driven(
+        self,
+        components: list[Any],
+        *,
+        hf_config: Any,
+        model: Any,
+        model_path: str | Path | None,
+    ) -> LLMExportResult:
+        """Graph-driven InferGen export for multimodal VLMs (e.g. Qwen3-VL) reusing `decompose_for_generation`."""
+        import torch
+
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        vocab_size = int(getattr(text_cfg, "vocab_size", 0))
+        hidden_size = int(getattr(text_cfg, "hidden_size", 0))
+        max_ctx = max(p.max_context_len for p in self.config.profiles)
+        weights_index = build_weights_index(model, model_path=model_path)
+        lm_prefix = _resolve_lm_weight_prefix(weights_index)
+        converter = FXToLLMDialectConverter(self.config)
+        helper_builder = LLMModelIRBuilder(
+            self.config, vocab_size=vocab_size, hidden_size=hidden_size, layers=[]
+        )
+
+        by_role: dict[StageRole, list[Any]] = {}
+        for c in components:
+            by_role.setdefault(c.role, []).append(c)
+
+        lm_comp = by_role[StageRole.PREFILL][0]
+        lm_head_comp = by_role.get(StageRole.LM_HEAD, [None])[0]
+        decode_comp = by_role.get(StageRole.DECODE, [None])[0]
+        vis_comps = by_role.get(StageRole.MODALITY_ENCODER, [])
+
+        stages_mlir: list[str] = []
+        stages_meta: list[dict[str, Any]] = []
+        prefill_pipeline: list[str] = []
+        decode_pipeline: list[str] = []
+
+        # 1. Modality encoders (fallback to structured torch-mlir ViT when data-dependent tolist() occurs)
+        for vcomp in vis_comps:
+            stage_art = self._export_vision_encoder_stage(vcomp, hf_config=hf_config)
+            vis_lines = helper_builder._emit_vision_encoder_stage(stage_art)
+            stages_mlir.append("\n".join(vis_lines))
+            stages_meta.append(
+                {
+                    "name": stage_art.name,
+                    "role": stage_art.role.value,
+                    "modality": stage_art.modality,
+                    "grid_merge_factor": stage_art.grid_merge_factor,
+                    "inputs": stage_art.inputs,
+                    "outputs": stage_art.outputs,
+                }
+            )
+            prefill_pipeline.append(stage_art.name)
+
+        # 2. Language model prefill stage (100% graph-driven FX analysis via InferGen BuildStep)
+        lm_in = lm_comp.sample_inputs
+        seq_dim = torch.export.Dim("seq", min=2, max=max_ctx)
+
+        class _PureLM(torch.nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor):
+                out = self.m(
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    use_cache=False,
+                )
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        pos = lm_in["position_ids"]
+        emb = lm_in["inputs_embeds"]
+        pos_seq_axis = pos.ndim - 1
+        ep_lm = torch.export.export(
+            _PureLM(lm_comp.module),
+            (emb, pos),
+            dynamic_shapes={"inputs_embeds": {1: seq_dim}, "position_ids": {pos_seq_axis: seq_dim}},
+            strict=False,
+        )
+        lm_mlir, lm_meta, lm_analysis = converter.convert_stage(
+            ep_lm,
+            stage_name=lm_comp.name,
+            stage_role="prefill",
+            output_port="hidden_states" if lm_head_comp is not None else "logits",
+            time_axis=1,
+            strip_param_prefix="m.",
+            add_param_prefix=f"{lm_prefix}.",
+        )
+        stages_mlir.append(lm_mlir)
+        stages_meta.append(lm_meta)
+        prefill_pipeline.append(lm_comp.name)
+
+        # 3. Standalone lm_head stage (if separated by decompose_for_generation)
+        if lm_head_comp is not None:
+            head_art = self._export_lm_head_stage(
+                lm_head_comp, hf_config=hf_config, weights_index=weights_index
+            )
+            head_lines = helper_builder._emit_lm_head_stage(head_art)
+            stages_mlir.append("\n".join(head_lines))
+            stages_meta.append(
+                {
+                    "name": head_art.name,
+                    "role": head_art.role.value,
+                    "inputs": head_art.inputs,
+                    "outputs": head_art.outputs,
+                }
+            )
+            prefill_pipeline.append(head_art.name)
+
+        # 4. Autoregressive decode stage (100% graph-driven FX analysis: embed + LM + lm_head)
+        if decode_comp is not None:
+            lm_backbone = lm_comp.module
+            head_mod = lm_head_comp.module if lm_head_comp is not None else getattr(model, "lm_head", None)
+
+            class _PureDecodeLM(torch.nn.Module):
+                def __init__(self, m: Any, head: Any) -> None:
+                    super().__init__()
+                    self.m = m
+                    self.head = head
+
+                def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor):
+                    out = self.m(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        use_cache=False,
+                    )
+                    h = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+                    return self.head(h) if self.head is not None else h
+
+            sample_ids = torch.zeros((1, emb.shape[1]), dtype=torch.long, device=emb.device)
+            ep_dec = torch.export.export(
+                _PureDecodeLM(lm_backbone, head_mod),
+                (sample_ids, pos),
+                dynamic_shapes={"input_ids": {1: seq_dim}, "position_ids": {pos_seq_axis: seq_dim}},
+                strict=False,
+            )
+            head_key_override = {
+                f"{lm_prefix}.head.weight": (
+                    "lm_head.weight"
+                    if "lm_head.weight" in weights_index.get("weights", {})
+                    else f"{lm_prefix}.embed_tokens.weight"
+                )
+            }
+            dec_mlir, dec_meta, _ = converter.convert_stage(
+                ep_dec,
+                stage_name=decode_comp.name,
+                stage_role="decode",
+                output_port="logits" if head_mod is not None else "hidden_states",
+                time_axis=1,
+                strip_param_prefix="m.",
+                add_param_prefix=f"{lm_prefix}.",
+                param_key_overrides=head_key_override,
+            )
+            stages_mlir.append(dec_mlir)
+            stages_meta.append(dec_meta)
+            decode_pipeline.append(decode_comp.name)
+
+        profiles_str = ", ".join(p.to_mlir_attr() for p in self.config.profiles)
+        prefill_syms = ", ".join(f"@{s}" for s in prefill_pipeline)
+        decode_syms = ", ".join(f"@{s}" for s in decode_pipeline)
+        model_lines = [
+            f"llm.model @{self.config.model_name} <{{",
+            f"  vocab_size = {vocab_size} : i64,",
+            f"  hidden_size = {hidden_size} : i64,",
+            f'  weights_index = "{self.config.weights_index}",',
+            f"  profiles = [{profiles_str}]",
+            "}> {",
+            f"  llm.pipeline prefill = [{prefill_syms}] decode = [{decode_syms}]",
+            "",
+            "\n\n".join(stages_mlir),
+            "}",
+        ]
+        mlir_ir = "\n".join(model_lines) + "\n"
+
+        manifest: dict[str, Any] = {
+            "spec_version": "0.4",
+            "model_name": self.config.model_name,
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "weights_index": self.config.weights_index,
+            "profiles": [p.to_dict() for p in self.config.profiles],
+            "pipeline": {
+                "prefill_stages": prefill_pipeline,
+                "decode_stages": decode_pipeline,
+            },
+            "stages": stages_meta,
+            "state_table": [c.state_spec.to_dict() for c in lm_analysis.state_contracts],
+            "state_contracts": {
+                "joint_recoverability": lm_analysis.joint_recoverability,
+                "states": [c.to_dict() for c in lm_analysis.state_contracts],
+            },
+        }
+        manifest_json = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+        return LLMExportResult(
+            mlir_ir=mlir_ir,
+            manifest=manifest,
+            manifest_json=manifest_json,
+            weights_index=weights_index,
+            stages=[],
+            layers=[],
+        )
+
+    def _export_transformers_graph_driven(
+        self,
+        prefill_comp: Any,
+        *,
+        hf_config: Any,
+        model: Any,
+        model_path: str | Path | None,
+    ) -> LLMExportResult:
+        """Reuses `decompose_for_generation` prefill inputs with `use_cache=False` for InferGen FX synthesis."""
+        import torch
+
+        submod = prefill_comp.module
+        subin = prefill_comp.sample_inputs
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        vocab_size = int(getattr(text_cfg, "vocab_size", 0))
+        hidden_size = int(getattr(text_cfg, "hidden_size", 0))
+        max_ctx = max(p.max_context_len for p in self.config.profiles)
+
+        input_ids = subin["input_ids"]
+        position_ids = subin.get("position_ids")
+
+        class _PureForwardWrapper(torch.nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, input_ids: torch.Tensor, position_ids: torch.Tensor):
+                out = self.m(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    use_cache=False,
+                    return_dict=False,
+                )
+                return out[0] if isinstance(out, (tuple, list)) else out
+
+        if position_ids is None:
+            position_ids = torch.arange(
+                input_ids.shape[1], device=input_ids.device, dtype=torch.long
+            ).unsqueeze(0)
+
+        wrapper = _PureForwardWrapper(submod)
+        seq_dim = torch.export.Dim("seq", min=2, max=max_ctx)
+        ep = torch.export.export(
+            wrapper,
+            (input_ids, position_ids),
+            dynamic_shapes={"input_ids": {1: seq_dim}, "position_ids": {1: seq_dim}},
+            strict=False,
+        )
+        converter = FXToLLMDialectConverter(self.config)
+        synthesized = converter.convert(
+            ep,
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            time_axis=1,
+            strip_param_prefix="m.",
+        )
+        weights_index = build_weights_index(model, model_path=model_path)
+        manifest_json = (
+            json.dumps(synthesized.manifest, indent=2, ensure_ascii=False) + "\n"
+        )
+        return LLMExportResult(
+            mlir_ir=synthesized.mlir_ir,
+            manifest=synthesized.manifest,
+            manifest_json=manifest_json,
+            weights_index=weights_index,
+            stages=[],
+            layers=[],
+        )
+
     def export_for_generation(
         self,
         model: Any,
@@ -524,6 +838,27 @@ class LLMExporter:
         has_modality_encoder = any(
             c.role == StageRole.MODALITY_ENCODER for c in components
         )
+
+        # Graph-driven InferGen path (zero arch hardcoding)
+        if self.config.capture_mode == "graph":
+            if not has_modality_encoder and not has_separate_lm_head:
+                prefill_comp = next(
+                    (c for c in components if c.role == StageRole.PREFILL), None
+                )
+                if prefill_comp is not None and "input_ids" in prefill_comp.sample_inputs:
+                    return self._export_transformers_graph_driven(
+                        prefill_comp,
+                        hf_config=hf_config,
+                        model=model,
+                        model_path=model_path,
+                    )
+            else:
+                return self._export_multimodal_graph_driven(
+                    components,
+                    hf_config=hf_config,
+                    model=model,
+                    model_path=model_path,
+                )
 
         builder = LLMModelIRBuilder(
             self.config,
@@ -609,6 +944,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=["bfloat16", "float16", "float32"],
         help="Model precision for tracing",
     )
+    parser.add_argument(
+        "--capture-mode",
+        default="graph",
+        choices=["graph", "module"],
+        help="Graph capture strategy: 'graph' (InferGen-style FX analysis) or 'module' (legacy)",
+    )
     args = parser.parse_args(argv)
 
     import torch
@@ -653,7 +994,9 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_name = args.model_name or Path(args.model).name
     sanitized_name = raw_name.lower().replace("-", "_").replace(".", "_")
-    exporter = LLMExporter(LLMExportConfig(model_name=sanitized_name))
+    exporter = LLMExporter(
+        LLMExportConfig(model_name=sanitized_name, capture_mode=args.capture_mode)
+    )
     result = exporter.export_for_generation(
         model, sample_inputs, model_path=args.model
     )

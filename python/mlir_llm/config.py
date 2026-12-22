@@ -174,3 +174,7 @@ class LLMExportConfig:
     # "linalg-on-tensors" / "stablehlo" only when eagerly lowering inner payloads).
     torch_mlir_output_type: str = "torch"
     externalize_weights: bool = True
+    # Capture backend:
+    # - "graph": InferGen-style whole-stage torch.export + FX BuildStep analysis (zero arch hardcoding)
+    # - "module": legacy module-attribute traversal exporter
+    capture_mode: str = "graph"

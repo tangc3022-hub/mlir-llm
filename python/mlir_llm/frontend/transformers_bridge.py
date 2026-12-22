@@ -286,13 +286,27 @@ def build_weights_index(
                                 "dtype": mlir_dtype_from_str(sl.get_dtype()),
                             }
 
-    if not weights and model is not None:
-        for name, param in model.named_parameters():
-            weights[name] = {
-                "shard": "in_memory",
-                "shape": list(param.shape),
-                "dtype": mlir_dtype_from_str(param.dtype),
-            }
+    if model is not None:
+        if not weights:
+            for name, param in model.named_parameters():
+                weights[name] = {
+                    "shard": "in_memory",
+                    "shape": list(param.shape),
+                    "dtype": mlir_dtype_from_str(param.dtype),
+                }
+        # Also record non-persistent buffers (e.g. rotary_emb.inv_freq) and tied aliases
+        for name, buf in model.named_buffers():
+            if name not in weights:
+                weights[name] = {
+                    "shard": "computed_buffer",
+                    "shape": list(buf.shape),
+                    "dtype": mlir_dtype_from_str(buf.dtype),
+                }
+        if "lm_head.weight" not in weights:
+            for alias in ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"):
+                if alias in weights:
+                    weights["lm_head.weight"] = {**weights[alias], "tied_to": alias}
+                    break
 
     return {
         "format": "safetensors",
