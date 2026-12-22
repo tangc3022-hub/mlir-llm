@@ -297,11 +297,14 @@ def build_weights_index(
         # Also record non-persistent buffers (e.g. rotary_emb.inv_freq) and tied aliases
         for name, buf in model.named_buffers():
             if name not in weights:
-                weights[name] = {
+                entry: dict[str, Any] = {
                     "shard": "computed_buffer",
                     "shape": list(buf.shape),
                     "dtype": mlir_dtype_from_str(buf.dtype),
                 }
+                if buf.numel() <= 4096:
+                    entry["inline_data"] = buf.detach().cpu().float().tolist()
+                weights[name] = entry
         if "lm_head.weight" not in weights:
             for alias in ("model.embed_tokens.weight", "model.language_model.embed_tokens.weight"):
                 if alias in weights:

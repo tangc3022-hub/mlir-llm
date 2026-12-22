@@ -1,0 +1,630 @@
+"""Lowers nested `llm` + `torch` Dialect MLIR into IREE Input MLIR & compiles `.vmfb`.
+
+Implements the decoupled production lowering strategy:
+  1. `llm.weight_ref` -> `util.global = #flow.parameter.named<"model"::"<key>">` +
+     `util.global.load` (zero-copy direct `.safetensors` mmap; auto-resolves `tied_to`
+     aliases and inlines tiny non-persistent `computed_buffer`s like `inv_freq`).
+  2. `llm.model` + `llm.stage` -> single `builtin.module` with multiple public
+     `func.func` entry points (`@prefill`, `@decode`) sharing global weights.
+  3. `!llm.kv_cache` + `llm.state_update` -> Tier 1 pre-allocated KV tensor
+     `tensor<2x1xH_kvxMaxSeqxDxT>` updated via `tensor.insert_slice` at `%start_pos`.
+  4. `llm.attention` -> 5D zero-copy GQA `iree_linalg_ext.attention` (eliminating
+     `repeat_kv` copies and enabling IREE's cross-backend FlashAttention codegen on
+     CPU, CUDA, ROCm, Vulkan, and Metal).
+  5. `#llm.profile` bounds -> `util.assume.int` dynamic dimension range hints.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class IREELoweringOptions:
+    """Configuration for lowering `llm` + `torch` MLIR to IREE and compiling `.vmfb`."""
+
+    max_cache_len: int = 512
+    parameter_scope: str = "model"
+    target_backend: str = "llvm-cpu"  # "llvm-cpu" | "cuda" | "rocm" | "vulkan-spirv" | "metal-spirv"
+    target_cpu: str = "host"
+    target_chip: str = ""  # e.g. "sm_80" for cuda, "gfx942" for rocm, "rdna3" / "ampere" for vulkan-spirv
+    extra_compile_args: tuple[str, ...] = ()
+
+
+_VTENSOR_RE = re.compile(r"^!torch\.vtensor<\[([^\]]*)\],([^>]+)>$")
+_KV_CACHE_RE = re.compile(
+    r"^!llm\.kv_cache<mode\s*=\s*(\w+),\s*heads\s*=\s*(\d+),\s*head_dim\s*=\s*(\d+),\s*dtype\s*=\s*(\w+)(?:,\s*window_size\s*=\s*(\d+))?.*>$"
+)
+_WEIGHT_TYPE_RE = re.compile(r"^!llm\.weight<\[([^\]]*)\],\s*([^>]+)>$")
+
+_STAGE_START_RE = re.compile(
+    r"^\s*llm\.stage\s+@(\w+)\s+role\s*=\s*#llm\.role<(\w+)>\s*\(\s*$"
+)
+_WEIGHT_REF_RE = re.compile(
+    r'^\s*(%[\w$.-]+)\s*=\s*llm\.weight_ref\s+"([^"]+)"\s*:\s*(!llm\.weight<[^>]+>)\s*$'
+)
+_CAST_WEIGHT_RE = re.compile(
+    r"^\s*(%[\w$.-]+)\s*=\s*builtin\.unrealized_conversion_cast\s+(%[\w$.-]+)\s*:\s*(!llm\.weight<[^>]+>)\s+to\s+(!torch\.vtensor<[^>]+>)\s*$"
+)
+_EMBEDDING_RE = re.compile(
+    r"^\s*(%[\w$.-]+)\s*=\s*llm\.embedding\s+(%[\w$.-]+),\s*(%[\w$.-]+)\s*:\s*\(([^,]+),\s*(!llm\.weight<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
+)
+_LAYER_START_RE = re.compile(
+    r"^\s*(?:(.+?)\s*=\s*)?llm\.layer\s*\(([^)]*)\)\s*<\{([^}]*)\}>\s*:\s*\((.+)\)\s*->\s*\((.+)\)\s*\{\s*$"
+)
+_YIELD_RE = re.compile(r"^\s*llm\.yield\s+(.+?)\s*:\s*(.+)$")
+_STATE_UPDATE_RE = re.compile(
+    r"^\s*(%[\w$.-]+)\s*=\s*llm\.state_update\s+(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*:\s*\((!llm\.kv_cache<[^>]+>),\s*(!torch\.vtensor<[^>]+>),\s*(!torch\.vtensor<[^>]+>),\s*(!torch\.vtensor<[^>]+>)\)\s*->\s*(!llm\.kv_cache<[^>]+>)\s*$"
+)
+_ATTENTION_RE = re.compile(
+    r"^\s*(%[\w$.-]+)\s*=\s*llm\.attention\s+(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*<\{([^}]*)\}>\s*:\s*\((!torch\.vtensor<[^>]+>),\s*(!llm\.kv_cache<[^>]+>),\s*(!torch\.vtensor<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
+)
+_RETURN_RE = re.compile(r"^\s*llm\.return\s+(.+?)\s*:\s*(.+)$")
+
+
+def _vtensor_to_builtin(vty: str) -> tuple[str, list[str], str]:
+    """Converts `!torch.vtensor<[1,?,896],bf16>` -> `('tensor<1x?x896xbf16>', ['1','?','896'], 'bf16')`."""
+    m = _VTENSOR_RE.match(vty.strip())
+    if not m:
+        raise ValueError(f"Unsupported torch vtensor type: {vty!r}")
+    dims = [d.strip() for d in m.group(1).split(",") if d.strip()]
+    raw_dt = m.group(2).strip()
+    builtin_dt = {"si64": "i64", "si32": "i32", "si16": "i16", "si8": "i8", "ui8": "i8"}.get(
+        raw_dt, raw_dt
+    )
+    dim_prefix = "x".join(dims) + "x" if dims else ""
+    return f"tensor<{dim_prefix}{builtin_dt}>", dims, builtin_dt
+
+
+def _weight_to_builtin(wty: str) -> str:
+    m = _WEIGHT_TYPE_RE.match(wty.strip())
+    if not m:
+        raise ValueError(f"Unsupported llm.weight type: {wty!r}")
+    dims = [d.strip() for d in m.group(1).split(",") if d.strip()]
+    raw_dt = m.group(2).strip()
+    builtin_dt = {"si64": "i64", "si32": "i32"}.get(raw_dt, raw_dt)
+    dim_prefix = "x".join(dims) + "x" if dims else ""
+    return f"tensor<{dim_prefix}{builtin_dt}>"
+
+
+def _kv_cache_to_builtin(kv_ty: str, max_cache_len: int) -> tuple[str, int, int, str, int | None]:
+    m = _KV_CACHE_RE.match(kv_ty.strip())
+    if not m:
+        raise ValueError(f"Unsupported !llm.kv_cache type for Tier 1 IREE lowering: {kv_ty!r}")
+    _mode, heads_s, dim_s, dtype, win_s = m.groups()
+    heads = int(heads_s)
+    head_dim = int(dim_s)
+    window = int(win_s) if win_s is not None else None
+    return f"tensor<2x1x{heads}x{max_cache_len}x{head_dim}x{dtype}>", heads, head_dim, dtype, window
+
+
+def _sanitize_global_sym(key: str) -> str:
+    return "__w_" + re.sub(r"[^A-Za-z0-9_]", "_", key)
+
+
+def _format_dense_floats(data: Any) -> str:
+    if isinstance(data, list):
+        return "[" + ", ".join(_format_dense_floats(x) for x in data) + "]"
+    return f"{float(data):.9e}"
+
+
+def lower_llm_mlir_to_iree(
+    llm_mlir: str,
+    manifest: dict[str, Any],
+    weights_index: dict[str, Any],
+    *,
+    options: IREELoweringOptions | None = None,
+) -> str:
+    """Transforms nested `llm` + `torch` MLIR into standalone IREE Input MLIR."""
+    opts = options or IREELoweringOptions()
+    model_name = manifest["model_name"]
+    weights_meta = weights_index.get("weights", {})
+    max_seq = opts.max_cache_len
+
+    # Pass 1: Collect all referenced external weights & inline computed buffers
+    global_decls: dict[str, str] = {}
+    inline_buffer_consts: dict[str, tuple[str, str]] = {}  # key -> (dense_attr, builtin_ty)
+
+    for line in llm_mlir.splitlines():
+        wm = _WEIGHT_REF_RE.match(line)
+        if not wm:
+            continue
+        _ssa, raw_key, wty = wm.groups()
+        builtin_ty = _weight_to_builtin(wty)
+        meta = weights_meta.get(raw_key, {})
+        canonical_key = meta.get("tied_to", raw_key)
+        canonical_meta = weights_meta.get(canonical_key, meta)
+
+        if canonical_meta.get("shard") == "computed_buffer":
+            if "inline_data" not in canonical_meta:
+                raise ValueError(
+                    f"Computed buffer {canonical_key!r} is missing 'inline_data' in weights_index.json; "
+                    "re-run mlir-llm-export to record small computed buffers."
+                )
+            dense_str = _format_dense_floats(canonical_meta["inline_data"])
+            inline_buffer_consts[raw_key] = (f"dense<{dense_str}>", builtin_ty)
+        else:
+            gsym = _sanitize_global_sym(canonical_key)
+            if gsym not in global_decls:
+                global_decls[gsym] = (
+                    f'  util.global private @{gsym} = #flow.parameter.named<"{opts.parameter_scope}"::"{canonical_key}"> : {builtin_ty}'
+                )
+
+    # Pass 2: Parse and lower each `llm.stage` into a public `func.func`
+    lines = llm_mlir.splitlines()
+    func_blocks: list[str] = []
+    i = 0
+    n_lines = len(lines)
+
+    while i < n_lines:
+        sm = _STAGE_START_RE.match(lines[i])
+        if not sm:
+            i += 1
+            continue
+        stage_name, _stage_role = sm.groups()
+        i += 1
+
+        # Parse stage arguments block until `) -> (`
+        raw_arg_lines: list[str] = []
+        while i < n_lines and not lines[i].strip().startswith(") -> ("):
+            raw_arg_lines.append(lines[i].strip().rstrip(","))
+            i += 1
+        i += 1  # skip `) -> (`
+
+        # Parse stage results block until `) {`
+        raw_res_lines: list[str] = []
+        while i < n_lines and not lines[i].strip().startswith(")"):
+            raw_res_lines.append(lines[i].strip().rstrip(","))
+            i += 1
+        i += 1  # skip `) {`
+
+        # Collect stage body lines until matching `  }`
+        body_lines: list[str] = []
+        brace_depth = 1
+        while i < n_lines and brace_depth > 0:
+            cur = lines[i]
+            # Count braces outside quotes
+            in_q = False
+            for ch in cur:
+                if ch == '"':
+                    in_q = not in_q
+                elif not in_q:
+                    if ch == "{":
+                        brace_depth += 1
+                    elif ch == "}":
+                        brace_depth -= 1
+            if brace_depth > 0:
+                body_lines.append(cur)
+            i += 1
+
+        func_blocks.append(
+            _lower_single_stage(
+                stage_name=stage_name,
+                raw_arg_lines=raw_arg_lines,
+                raw_res_lines=raw_res_lines,
+                body_lines=body_lines,
+                weights_meta=weights_meta,
+                inline_buffer_consts=inline_buffer_consts,
+                opts=opts,
+                max_seq=max_seq,
+            )
+        )
+
+    out_lines = [f"module @{model_name} {{"]
+    if global_decls:
+        out_lines.extend(global_decls.values())
+        out_lines.append("")
+    out_lines.append("\n\n".join(func_blocks))
+    out_lines.append("}")
+    return "\n".join(out_lines) + "\n"
+
+
+def _lower_single_stage(
+    *,
+    stage_name: str,
+    raw_arg_lines: list[str],
+    raw_res_lines: list[str],
+    body_lines: list[str],
+    weights_meta: dict[str, Any],
+    inline_buffer_consts: dict[str, tuple[str, str]],
+    opts: IREELoweringOptions,
+    max_seq: int,
+) -> str:
+    func_args: list[str] = []
+    entry_Lines: list[str] = [
+        "    %c0 = arith.constant 0 : index",
+        "    %c1 = arith.constant 1 : index",
+        "    %c2 = arith.constant 2 : index",
+    ]
+    ssa_remap: dict[str, str] = {}
+    kv_state_info: dict[str, tuple[str, int, int, str, int | None]] = {}
+
+    first_seq_builtin_arg: str | None = None
+    inserted_start_pos = False
+
+    # Convert stage arguments:
+    # - Keep user !torch.vtensor inputs (except batch_offset / slot_mapping which are replaced by %start_pos_i64 : i64)
+    # - Convert !llm.kv_cache handles -> tensor<2x1xH_kvxMaxSeqxDxT>
+    for arg_line in raw_arg_lines:
+        if not arg_line:
+            continue
+        # Strip optional `{llm.port = ...}`
+        port_part = ""
+        if "{" in arg_line:
+            decl_part, port_part = arg_line.split("{", 1)
+        else:
+            decl_part = arg_line
+        ssa_name, ty_str = [x.strip() for x in decl_part.split(":", 1)]
+
+        if "batch_offset" in port_part:
+            if not inserted_start_pos:
+                func_args.append("%start_pos_i64: i64")
+                entry_Lines.append(
+                    "    %start_pos_raw = arith.index_cast %start_pos_i64 : i64 to index"
+                )
+                entry_Lines.append(
+                    f"    %start_pos = util.assume.int %start_pos_raw<umin = 0, umax = {max_seq}> : index"
+                )
+                inserted_start_pos = True
+            continue
+        if "slot_mapping" in port_part:
+            continue
+
+        if ty_str.startswith("!torch.vtensor<"):
+            b_ty, dims, _dt = _vtensor_to_builtin(ty_str)
+            b_arg = f"{ssa_name}_b"
+            func_args.append(f"{b_arg}: {b_ty}")
+            entry_Lines.append(
+                f'    {ssa_name} = "torch_c.from_builtin_tensor"({b_arg}) : ({b_ty}) -> {ty_str}'
+            )
+            if first_seq_builtin_arg is None and len(dims) >= 2 and dims[1] == "?":
+                first_seq_builtin_arg = (b_arg, b_ty)
+        elif ty_str.startswith("!llm.kv_cache<"):
+            b_ty, heads, head_dim, dt, win = _kv_cache_to_builtin(ty_str, max_seq)
+            func_args.append(f"{ssa_name}: {b_ty}")
+            kv_state_info[ssa_name] = (b_ty, heads, head_dim, dt, win)
+        else:
+            raise ValueError(f"Unsupported stage argument type in IREE lowering: {ty_str!r}")
+
+    # Convert stage result types
+    func_results: list[str] = []
+    primary_res_vty = ""
+    primary_res_bty = ""
+    for r_idx, res_line in enumerate(raw_res_lines):
+        if not res_line:
+            continue
+        ty_part = res_line.split("{", 1)[0].strip()
+        if r_idx == 0 and ty_part.startswith("!torch.vtensor<"):
+            b_ty, _, _ = _vtensor_to_builtin(ty_part)
+            primary_res_vty = ty_part
+            primary_res_bty = b_ty
+            func_results.append(b_ty)
+        elif ty_part.startswith("!llm.kv_cache<"):
+            b_ty, _, _, _, _ = _kv_cache_to_builtin(ty_part, max_seq)
+            func_results.append(b_ty)
+        else:
+            raise ValueError(f"Unsupported stage result type in IREE lowering: {ty_part!r}")
+
+    # Emit sequence length & shared causal additive mask `[1, 1, 1, %q_len, %total_len]` once per stage!
+    assert first_seq_builtin_arg is not None
+    seq_arg_ssa, seq_arg_ty = first_seq_builtin_arg
+    # Determine attention dtype from first kv cache (default bf16)
+    attn_dt = next(iter(kv_state_info.values()))[3] if kv_state_info else "bf16"
+    neg_inf_lit = "-3.38953139e+38" if attn_dt == "f32" else "-3.38e+38"
+    if attn_dt == "f16":
+        neg_inf_lit = "-6.5504e+04"
+
+    entry_Lines.extend(
+        [
+            f"    %q_len_raw = tensor.dim {seq_arg_ssa}, %c1 : {seq_arg_ty}",
+            f"    %q_len = util.assume.int %q_len_raw<umin = 1, umax = {max_seq}> : index",
+            "    %total_len = arith.addi %start_pos, %q_len : index",
+            f"    %zero_mask_val = arith.constant 0.0 : {attn_dt}",
+            f"    %neginf_mask_val = arith.constant {neg_inf_lit} : {attn_dt}",
+            f"    %mask_empty = tensor.empty(%q_len, %total_len) : tensor<1x1x1x?x?x{attn_dt}>",
+            "    %causal_mask = linalg.generic {",
+            "      indexing_maps = [affine_map<(b, h, g, m, n) -> (b, h, g, m, n)>],",
+            '      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]',
+            f"    }} outs(%mask_empty : tensor<1x1x1x?x?x{attn_dt}>) {{",
+            f"    ^bb0(%out_elem: {attn_dt}):",
+            "      %m_idx = linalg.index 3 : index",
+            "      %n_idx = linalg.index 4 : index",
+            "      %abs_q = arith.addi %start_pos, %m_idx : index",
+            "      %valid = arith.cmpi ule, %n_idx, %abs_q : index",
+            f"      %sel = arith.select %valid, %zero_mask_val, %neginf_mask_val : {attn_dt}",
+            f"      linalg.yield %sel : {attn_dt}",
+            f"    }} -> tensor<1x1x1x?x?x{attn_dt}>",
+        ]
+    )
+
+    def _remap_tok(ssa: str) -> str:
+        cur = ssa
+        while cur in ssa_remap:
+            cur = ssa_remap[cur]
+        return cur
+
+    ssa_token_re = re.compile(r"(%[\w$.-]+)")
+
+    def _remap_line(text: str) -> str:
+        return ssa_token_re.sub(lambda m: _remap_tok(m.group(1)), text)
+
+    weight_builtin_ssa: dict[str, tuple[str, str]] = {}  # weight_ref ssa -> (builtin_ssa, builtin_ty)
+    layer_result_stack: list[list[str]] = []
+    out_body: list[str] = list(entry_Lines)
+    uid = [0]
+
+    def _next_id() -> int:
+        v = uid[0]
+        uid[0] += 1
+        return v
+
+    for raw_line in body_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+
+        # 1. llm.layer header -> inline body directly, record result SSAs on stack
+        lm = _LAYER_START_RE.match(raw_line)
+        if lm:
+            lhs_str = lm.group(1) or ""
+            res_ssas = [x.strip() for x in lhs_str.split(",") if x.strip()]
+            layer_result_stack.append(res_ssas)
+            continue
+
+        # 2. llm.yield inside inlined llm.layer -> bind layer result SSAs to yielded values
+        ym = _YIELD_RE.match(raw_line)
+        if ym and layer_result_stack:
+            yield_vals = [_remap_tok(x.strip()) for x in ym.group(1).split(",")]
+            res_ssas = layer_result_stack.pop()
+            for r_ssa, y_val in zip(res_ssas, yield_vals):
+                ssa_remap[r_ssa] = y_val
+                if y_val in kv_state_info:
+                    kv_state_info[r_ssa] = kv_state_info[y_val]
+            continue
+
+        # Skip closing `}` of inlined `llm.layer`
+        if stripped == "}":
+            continue
+
+        # 3. llm.weight_ref -> util.global.load (or inline arith.constant for tiny buffers)
+        wm = _WEIGHT_REF_RE.match(raw_line)
+        if wm:
+            w_ssa, raw_key, wty = wm.groups()
+            b_ty = _weight_to_builtin(wty)
+            b_ssa = f"{w_ssa}_b_{_next_id()}"
+            if raw_key in inline_buffer_consts:
+                dense_attr, c_ty = inline_buffer_consts[raw_key]
+                out_body.append(f"    {b_ssa} = arith.constant {dense_attr} : {c_ty}")
+            else:
+                meta = weights_meta.get(raw_key, {})
+                canonical_key = meta.get("tied_to", raw_key)
+                gsym = _sanitize_global_sym(canonical_key)
+                out_body.append(f"    {b_ssa} = util.global.load @{gsym} : {b_ty}")
+            weight_builtin_ssa[w_ssa] = (b_ssa, b_ty)
+            continue
+
+        # 4. builtin.unrealized_conversion_cast %w : !llm.weight -> !torch.vtensor
+        cm = _CAST_WEIGHT_RE.match(raw_line)
+        if cm:
+            dst_ssa, src_w_ssa, _wty, dst_vty = cm.groups()
+            b_ssa, b_ty = weight_builtin_ssa[_remap_tok(src_w_ssa)]
+            out_body.append(
+                f'    {dst_ssa} = "torch_c.from_builtin_tensor"({b_ssa}) : ({b_ty}) -> {dst_vty}'
+            )
+            continue
+
+        # 5. llm.embedding -> torch_c.from_builtin_tensor + torch.aten.embedding
+        em = _EMBEDDING_RE.match(raw_line)
+        if em:
+            out_ssa, ids_ssa, w_ssa, ids_ty, _wty, out_vty = em.groups()
+            ids_ssa = _remap_tok(ids_ssa)
+            b_ssa, b_ty = weight_builtin_ssa[_remap_tok(w_ssa)]
+            _, dims, dt = _vtensor_to_builtin(out_vty)
+            # Build matching weight vtensor type from builtin weight tensor
+            w_dims = b_ty[len("tensor<") : -1].split("x")[:-1]
+            w_vty = f"!torch.vtensor<[{','.join(w_dims)}],{dt}>"
+            n = _next_id()
+            wt_ssa = f"%emb_wt_{n}"
+            m1_ssa = f"%emb_m1_{n}"
+            false_ssa = f"%emb_f_{n}"
+            out_body.extend(
+                [
+                    f'    {wt_ssa} = "torch_c.from_builtin_tensor"({b_ssa}) : ({b_ty}) -> {w_vty}',
+                    f'    {m1_ssa} = "torch.constant.int"() <{{value = -1 : i64}}> : () -> !torch.int',
+                    f'    {false_ssa} = "torch.constant.bool"() <{{value = false}}> : () -> !torch.bool',
+                    f'    {out_ssa} = "torch.aten.embedding"({wt_ssa}, {ids_ssa}, {m1_ssa}, {false_ssa}, {false_ssa}) : ({w_vty}, {ids_ty.strip()}, !torch.int, !torch.bool, !torch.bool) -> {out_vty}',
+                ]
+            )
+            continue
+
+        # 6. llm.state_update -> tensor.insert_slice into Tier 1 KV buffer
+        sum_m = _STATE_UPDATE_RE.match(raw_line)
+        if sum_m:
+            (
+                next_st_ssa,
+                in_st_ssa,
+                k_ssa,
+                v_ssa,
+                _off_ssa,
+                kv_ty,
+                k_vty,
+                v_vty,
+                _off_ty,
+                _out_kv_ty,
+            ) = sum_m.groups()
+            in_st_ssa = _remap_tok(in_st_ssa)
+            k_ssa = _remap_tok(k_ssa)
+            v_ssa = _remap_tok(v_ssa)
+            kv_bty, heads, head_dim, dt, win = _kv_cache_to_builtin(kv_ty, max_seq)
+            k_bty, _, _ = _vtensor_to_builtin(k_vty)
+            v_bty, _, _ = _vtensor_to_builtin(v_vty)
+            n = _next_id()
+            kb = f"%k_b_{n}"
+            vb = f"%v_b_{n}"
+            tmp_kv = f"%kv_mid_{n}"
+            out_body.extend(
+                [
+                    f'    {kb} = "torch_c.to_builtin_tensor"({k_ssa}) : ({k_vty}) -> {k_bty}',
+                    f'    {vb} = "torch_c.to_builtin_tensor"({v_ssa}) : ({v_vty}) -> {v_bty}',
+                    f"    {tmp_kv} = tensor.insert_slice {kb} into {in_st_ssa}[0, 0, 0, %start_pos, 0] [1, 1, {heads}, %q_len, {head_dim}] [1, 1, 1, 1, 1] : {k_bty} into {kv_bty}",
+                    f"    {next_st_ssa} = tensor.insert_slice {vb} into {tmp_kv}[1, 0, 0, %start_pos, 0] [1, 1, {heads}, %q_len, {head_dim}] [1, 1, 1, 1, 1] : {v_bty} into {kv_bty}",
+                ]
+            )
+            kv_state_info[next_st_ssa] = (kv_bty, heads, head_dim, dt, win)
+            continue
+
+        # 7. llm.attention -> 5D zero-copy GQA iree_linalg_ext.attention
+        am = _ATTENTION_RE.match(raw_line)
+        if am:
+            (
+                out_ssa,
+                q_ssa,
+                kv_ssa,
+                _off_ssa,
+                props_str,
+                q_vty,
+                kv_ty,
+                _off_ty,
+                out_vty,
+            ) = am.groups()
+            q_ssa = _remap_tok(q_ssa)
+            kv_ssa = _remap_tok(kv_ssa)
+            q_bty, q_dims, dt = _vtensor_to_builtin(q_vty)
+            kv_bty, kv_heads, head_dim, _, _ = _kv_cache_to_builtin(kv_ty, max_seq)
+            q_heads = int(q_dims[1])
+            group_size = q_heads // kv_heads
+
+            scale_m = re.search(r"scale\s*=\s*([0-9.eE+-]+)", props_str)
+            scale_val = (
+                float(scale_m.group(1))
+                if scale_m
+                else 1.0 / math.sqrt(float(head_dim))
+            )
+
+            n = _next_id()
+            qb = f"%q_b_{n}"
+            q5 = f"%q_5d_{n}"
+            k_hist = f"%k_hist_{n}"
+            v_hist = f"%v_hist_{n}"
+            scale_ssa = f"%scale_{n}"
+            init_5d = f"%attn_init_{n}"
+            out_5d = f"%attn_5d_{n}"
+            out_4d = f"%attn_4d_{n}"
+            q5_ty = f"tensor<1x{kv_heads}x{group_size}x?x{head_dim}x{dt}>"
+            kv_slice_ty = f"tensor<1x{kv_heads}x?x{head_dim}x{dt}>"
+
+            out_body.extend(
+                [
+                    f'    {qb} = "torch_c.to_builtin_tensor"({q_ssa}) : ({q_vty}) -> {q_bty}',
+                    f"    {q5} = tensor.expand_shape {qb} [[0], [1, 2], [3], [4]] output_shape [1, {kv_heads}, {group_size}, %q_len, {head_dim}] : {q_bty} into {q5_ty}",
+                    f"    {k_hist} = tensor.extract_slice {kv_ssa}[0, 0, 0, 0, 0] [1, 1, {kv_heads}, %total_len, {head_dim}] [1, 1, 1, 1, 1] : {kv_bty} to {kv_slice_ty}",
+                    f"    {v_hist} = tensor.extract_slice {kv_ssa}[1, 0, 0, 0, 0] [1, 1, {kv_heads}, %total_len, {head_dim}] [1, 1, 1, 1, 1] : {kv_bty} to {kv_slice_ty}",
+                    f"    {scale_ssa} = arith.constant {scale_val:.9e} : {dt}",
+                    f"    {init_5d} = tensor.empty(%q_len) : {q5_ty}",
+                    f"    {out_5d} = iree_linalg_ext.attention <{{",
+                    "      indexing_maps = [",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> (b, h, g, m, k1)>,",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> (b, h, k2, k1)>,",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> (b, h, k2, n)>,",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> ()>,",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> (b, 0, 0, m, k2)>,",
+                    "        affine_map<(b, h, g, m, n, k1, k2) -> (b, h, g, m, n)>",
+                    "      ]",
+                    f"    }}> ins({q5}, {k_hist}, {v_hist}, {scale_ssa}, %causal_mask : {q5_ty}, {kv_slice_ty}, {kv_slice_ty}, {dt}, tensor<1x1x1x?x?x{dt}>) outs({init_5d} : {q5_ty}) {{",
+                    "    ^bb0(%score: f32):",
+                    "      iree_linalg_ext.yield %score : f32",
+                    f"    }} -> {q5_ty}",
+                    f"    {out_4d} = tensor.collapse_shape {out_5d} [[0], [1, 2], [3], [4]] : {q5_ty} into {q_bty}",
+                    f'    {out_ssa} = "torch_c.from_builtin_tensor"({out_4d}) : ({q_bty}) -> {out_vty}',
+                ]
+            )
+            continue
+
+        # 8. llm.return -> convert primary logits to builtin tensor & return
+        rm = _RETURN_RE.match(raw_line)
+        if rm:
+            ret_vals = [_remap_tok(x.strip()) for x in rm.group(1).split(",")]
+            logits_b = "%logits_out_b"
+            out_body.append(
+                f'    {logits_b} = "torch_c.to_builtin_tensor"({ret_vals[0]}) : ({primary_res_vty}) -> {primary_res_bty}'
+            )
+            final_vals = ", ".join([logits_b] + ret_vals[1:])
+            final_tys = ", ".join(func_results)
+            out_body.append(f"    return {final_vals} : {final_tys}")
+            continue
+
+        # 9. Inner torch.* operation -> preserve verbatim with remapped SSAs
+        out_body.append(f"    {_remap_line(stripped)}")
+
+    sig_args = ", ".join(func_args)
+    sig_res = ", ".join(func_results)
+    header = f"  func.func @{stage_name}({sig_args}) -> ({sig_res}) {{"
+    return "\n".join([header] + out_body + ["  }"])
+
+
+def compile_iree_mlir_to_vmfb(
+    iree_mlir: str,
+    *,
+    options: IREELoweringOptions | None = None,
+) -> bytes:
+    """Compiles IREE Input MLIR into a `.vmfb` flatbuffer executable."""
+    import iree.compiler as ireec
+
+    opts = options or IREELoweringOptions()
+    extra = list(opts.extra_compile_args)
+    if opts.target_backend == "llvm-cpu" and opts.target_cpu:
+        if not any("--iree-llvmcpu-target-cpu" in a for a in extra):
+            extra.append(f"--iree-llvmcpu-target-cpu={opts.target_cpu}")
+    elif opts.target_backend == "cuda" and opts.target_chip:
+        extra.append(f"--iree-cuda-target={opts.target_chip}")
+    elif opts.target_backend == "rocm" and opts.target_chip:
+        extra.append(f"--iree-rocm-target={opts.target_chip}")
+    elif opts.target_backend == "vulkan-spirv" and opts.target_chip:
+        extra.append(f"--iree-vulkan-target={opts.target_chip}")
+
+    return ireec.compile_str(
+        iree_mlir,
+        target_backends=[opts.target_backend],
+        input_type="auto",
+        extra_args=extra,
+    )
+
+
+def lower_and_compile_to_iree(
+    export_dir: str | Path,
+    *,
+    output_vmfb: str | Path | None = None,
+    save_iree_mlir: bool = True,
+    options: IREELoweringOptions | None = None,
+) -> tuple[Path, Path | None]:
+    """End-to-end helper: loads an `mlir-llm` export directory and compiles `<model>.vmfb`."""
+    opts = options or IREELoweringOptions()
+    exp = Path(export_dir)
+    manifest = json.loads((exp / "llm_manifest.json").read_text(encoding="utf-8"))
+    model_name = manifest["model_name"]
+    llm_mlir = (exp / f"{model_name}.mlir").read_text(encoding="utf-8")
+    weights_index = json.loads(
+        (exp / manifest["weights_index"]).read_text(encoding="utf-8")
+    )
+
+    iree_mlir = lower_llm_mlir_to_iree(
+        llm_mlir, manifest, weights_index, options=opts
+    )
+    iree_mlir_path: Path | None = None
+    if save_iree_mlir:
+        iree_mlir_path = exp / f"{model_name}.iree.mlir"
+        iree_mlir_path.write_text(iree_mlir, encoding="utf-8")
+
+    vmfb_bytes = compile_iree_mlir_to_vmfb(iree_mlir, options=opts)
+    vmfb_path = (
+        Path(output_vmfb)
+        if output_vmfb is not None
+        else (exp / f"{model_name}.{opts.target_backend}.vmfb")
+    )
+    vmfb_path.write_bytes(vmfb_bytes)
+    return vmfb_path, iree_mlir_path

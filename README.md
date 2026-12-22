@@ -71,9 +71,27 @@ cmake --build build --target mlir-llm-opt mlir-llm-translate -j$(nproc)
 cmake --preset with-torch-mlir -DMLIR_LLM_TORCH_MLIR_SOURCE_DIR=/path/to/torch-mlir
 ```
 
-### Python 导出库
+### Python 导出库与 IREE 多后端编译推理
 
 ```bash
-pip install -e ".[torch-mlir,dev]"
+pip install -e ".[torch-mlir,iree,dev]"
+
+# 1. 图驱动导出 LLM Dialect + Torch Dialect IR
+mlir-llm-export --model /path/to/Qwen2.5-0.5B --capture-mode graph --output-dir out/qwen2_5
+
+# 2. 降级为 IREE Input MLIR 并编译多后端 .vmfb（权重保持外部 Safetensors 零拷贝挂载）
+mlir-llm-compile-iree --export-dir out/qwen2_5 --backend llvm-cpu --max-cache-len 512
+mlir-llm-compile-iree --export-dir out/qwen2_5 --backend cuda --target-chip sm_80 --max-cache-len 512
+mlir-llm-compile-iree --export-dir out/qwen2_5 --backend rocm --target-chip gfx942 --max-cache-len 512
+
+# 3. 使用零模型定制代码的通用 IREELLMRuntime 执行自回归推理
+mlir-llm-run-iree \
+  --export-dir out/qwen2_5 \
+  --vmfb out/qwen2_5/qwen2_5.llvm-cpu.vmfb \
+  --tokenizer /path/to/Qwen2.5-0.5B \
+  --prompt "The capital of France is" \
+  --max-cache-len 512
+
+# 4. 运行全量单元测试与 IREE 端到端对拍测试
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 ```
