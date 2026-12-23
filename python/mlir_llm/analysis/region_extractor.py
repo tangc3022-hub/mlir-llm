@@ -17,6 +17,7 @@ from typing import Any
 
 from ..config import StateSpec
 from ..frontend.transformers_bridge import mlir_dtype_from_str
+from .loop_reroll import detect_unrolled_loops
 from .time_coord import NodeTimeInfo, _is_causal_mask_node, analyze_time_and_stability
 
 
@@ -377,9 +378,61 @@ def analyze_exported_program(
             )
             continue
 
-    # Compute nodes reachable from output after replacing Attention/Conv1d boundaries
-    # so mask-only helpers (e.g. packed-sequence document-ID cumsum) are not misclassified
-    # as persistent model recurrent states.
+    # Pass 1b: Strategy-2 Loop Rerolling & High-Level Pattern Lifting
+    # Detects unrolled scan loops (`for i in range(K)`) and triangular loops (`for i in range(1, C)`),
+    # lifting recognized GDN patterns (`kind="gdn"`) and preserving generic rerolled loops (`kind="recurrent_scan"`).
+    from ..passes.pattern_lifting import lift_rerolled_loops
+
+    reroll_result = detect_unrolled_loops(graph)
+    lifted_loops = lift_rerolled_loops(reroll_result)
+    reroll_absorbed_all: set[Any] = set()
+    for ll in lifted_loops:
+        ninfo = node_info.get(ll.anchor_node)
+        layer_idx = (
+            ninfo.layer_index
+            if (ninfo is not None and ninfo.layer_index is not None)
+            else len(regions)
+        )
+        region_id = f"region_{region_counter}"
+        region_counter += 1
+        state_id = f"rec_state_{len(contracts_by_producer)}"
+        producer_key = f"{ll.kind}:{ll.anchor_node.name}"
+        spec = StateSpec(
+            layer_index=layer_idx,
+            kind="recurrent_state",
+            mode=ll.state_mode,
+            shape=ll.carry_shape,
+            dtype=ll.carry_dtype,
+        )
+        contracts_by_producer[producer_key] = StateContract(
+            state_id=state_id,
+            producer_key=producer_key,
+            state_spec=spec,
+            retention_window=1,
+            recoverability="snapshot_only",
+            consumers=[region_id],
+        )
+        reg_attrs = dict(ll.attrs)
+        reg_attrs["rerolled_loop"] = ll.scan_loop
+        if ll.triangular_loop is not None:
+            reg_attrs["triangular_loop"] = ll.triangular_loop
+        regions.append(
+            CrossTokenRegion(
+                region_id=region_id,
+                kind=ll.kind,
+                anchor_node=ll.anchor_node,
+                absorbed_nodes=ll.absorbed_nodes,
+                boundary_inputs=ll.boundary_inputs,
+                state_id=state_id,
+                layer_index=ninfo.layer_index if ninfo is not None else None,
+                attrs=reg_attrs,
+            )
+        )
+        reroll_absorbed_all.update(ll.absorbed_nodes)
+
+    # Compute nodes reachable from output after replacing Attention/Conv1d/Lifted-Loop boundaries
+    # so mask-only helpers (e.g. packed-sequence document-ID cumsum) or intra-chunk cumsums
+    # already absorbed into lifted GDN regions are not misclassified as duplicate recurrent states.
     anchor_map = {r.anchor_node: r for r in regions}
     live_after_attn: set[Any] = set()
     worklist: list[Any] = [output_node] if output_node is not None else []
@@ -405,7 +458,7 @@ def analyze_exported_program(
 
     # Pass 2: Explicit causal recurrence / scan (`aten.cumsum` along time axis) on live dataflow
     for node in graph.nodes:
-        if node.op != "call_function" or node not in live_after_attn:
+        if node.op != "call_function" or node not in live_after_attn or node in reroll_absorbed_all:
             continue
         target = str(node.target)
         ninfo = node_info[node]

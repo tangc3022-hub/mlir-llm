@@ -45,6 +45,12 @@ _VTENSOR_RE = re.compile(r"^!torch\.vtensor<\[([^\]]*)\],([^>]+)>$")
 _KV_CACHE_RE = re.compile(
     r"^!llm\.kv_cache<mode\s*=\s*(\w+),\s*heads\s*=\s*(\d+),\s*head_dim\s*=\s*(\d+),\s*dtype\s*=\s*(\w+)(?:,\s*window_size\s*=\s*(\d+))?.*>$"
 )
+_CONV_STATE_RE = re.compile(
+    r"^!llm\.conv_state<kernel_size\s*=\s*(\d+),\s*channels\s*=\s*(\d+),\s*dtype\s*=\s*(\w+).*>$"
+)
+_RECURRENT_STATE_RE = re.compile(
+    r"^!llm\.recurrent_state<mode\s*=\s*(\w+),\s*shape\s*=\s*\[([^\]]+)\],\s*dtype\s*=\s*(\w+).*>$"
+)
 _WEIGHT_TYPE_RE = re.compile(r"^!llm\.weight<\[([^\]]*)\],\s*([^>]+)>$")
 
 _STAGE_START_RE = re.compile(
@@ -57,7 +63,7 @@ _CAST_WEIGHT_RE = re.compile(
     r"^\s*(%[\w$.-]+)\s*=\s*builtin\.unrealized_conversion_cast\s+(%[\w$.-]+)\s*:\s*(!llm\.weight<[^>]+>)\s+to\s+(!torch\.vtensor<[^>]+>)\s*$"
 )
 _EMBEDDING_RE = re.compile(
-    r"^\s*(%[\w$.-]+)\s*=\s*llm\.embedding\s+(%[\w$.-]+),\s*(%[\w$.-]+)\s*:\s*\(([^,]+),\s*(!llm\.weight<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
+    r"^\s*(%[\w$.-]+)\s*=\s*llm\.embedding\s+(%[\w$.-]+),\s*(%[\w$.-]+)\s*:\s*\((!torch\.vtensor<[^>]+>),\s*(!llm\.weight<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
 )
 _LAYER_START_RE = re.compile(
     r"^\s*(?:(.+?)\s*=\s*)?llm\.layer\s*\(([^)]*)\)\s*<\{([^}]*)\}>\s*:\s*\((.+)\)\s*->\s*\((.+)\)\s*\{\s*$"
@@ -68,6 +74,12 @@ _STATE_UPDATE_RE = re.compile(
 )
 _ATTENTION_RE = re.compile(
     r"^\s*(%[\w$.-]+)\s*=\s*llm\.attention\s+(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*<\{([^}]*)\}>\s*:\s*\((!torch\.vtensor<[^>]+>),\s*(!llm\.kv_cache<[^>]+>),\s*(!torch\.vtensor<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
+)
+_CAUSAL_CONV1D_RE = re.compile(
+    r"^\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*=\s*llm\.causal_conv1d\s+(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*:\s*\((!torch\.vtensor<[^>]+>),\s*(!torch\.vtensor<[^>]+>),\s*(!llm\.conv_state<[^>]+>),\s*(!torch\.vtensor<[^>]+>)\)\s*->\s*\((!torch\.vtensor<[^>]+>),\s*(!llm\.conv_state<[^>]+>)\)\s*$"
+)
+_GDN_OP_RE = re.compile(
+    r"^\s*(%[\w$.-]+),\s*(%[\w$.-]+)\s*=\s*llm\.(gdn_chunk|gdn_recurrent)\s*\(([^)]+)\),\s*(%[\w$.-]+),\s*(%[\w$.-]+)(?:\s*<\{([^}]*)\}>)?\s*:\s*\((.+)\)\s*->\s*\((!torch\.vtensor<[^>]+>),\s*(!llm\.recurrent_state<[^>]+>)\)\s*$"
 )
 _TOKEN_SELECT_RE = re.compile(
     r"^\s*(%[\w$.-]+)\s*=\s*llm\.token_select\s+(%[\w$.-]+),\s*(%[\w$.-]+)\s*(?:<\{([^}]*)\}>|\{([^}]*)\})?\s*:\s*\((!torch\.vtensor<[^>]+>),\s*(!torch\.vtensor<[^>]+>)\)\s*->\s*(!torch\.vtensor<[^>]+>)\s*$"
@@ -109,6 +121,299 @@ def _kv_cache_to_builtin(kv_ty: str, max_cache_len: int) -> tuple[str, int, int,
     head_dim = int(dim_s)
     window = int(win_s) if win_s is not None else None
     return f"tensor<2x1x{heads}x{max_cache_len}x{head_dim}x{dtype}>", heads, head_dim, dtype, window
+
+
+def _conv_state_to_builtin(cs_ty: str) -> tuple[str, int, int, str]:
+    m = _CONV_STATE_RE.match(cs_ty.strip())
+    if not m:
+        raise ValueError(f"Unsupported !llm.conv_state type: {cs_ty!r}")
+    k_s, c_s, dt = m.groups()
+    kernel = int(k_s)
+    channels = int(c_s)
+    return f"tensor<1x{channels}x{kernel - 1}x{dt}>", kernel, channels, dt
+
+
+def _recurrent_state_to_builtin(rs_ty: str) -> tuple[str, str, tuple[int, ...], str]:
+    m = _RECURRENT_STATE_RE.match(rs_ty.strip())
+    if not m:
+        raise ValueError(f"Unsupported !llm.recurrent_state type: {rs_ty!r}")
+    mode, shape_s, dt = m.groups()
+    dims = tuple(int(d.strip()) for d in shape_s.split(",") if d.strip())
+    dim_str = "x".join(str(d) for d in dims)
+    return f"tensor<1x{dim_str}x{dt}>", mode, dims, dt
+
+
+def _split_top_level_types(text: str) -> list[str]:
+    parts: list[str] = []
+    depth_a = depth_s = depth_p = 0
+    buf: list[str] = []
+    for ch in text:
+        if ch == "<":
+            depth_a += 1
+        elif ch == ">":
+            depth_a -= 1
+        elif ch == "[":
+            depth_s += 1
+        elif ch == "]":
+            depth_s -= 1
+        elif ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p -= 1
+        if ch == "," and depth_a == 0 and depth_s == 0 and depth_p == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _build_gdn_helper_mlir(
+    fn_name: str,
+    *,
+    hk: int,
+    hv: int,
+    dk: int,
+    dv: int,
+    in_dt: str,
+    use_l2norm: bool,
+    eps: float,
+) -> str:
+    """Emits a private pure-Linalg + `scf.for` Gated Delta Rule helper function.
+
+    Computes exact float32 Gated Delta Rule recurrence across dynamic sequence length:
+      - Optional L2 normalization on Q/K (`x * rsqrt(sum(x^2) + eps)`) and `q *= dk**-0.5`
+      - Optional GVA head repeat when `hk != hv`
+      - Static-inner-shape `scf.for %t = 0 to %seq` with fused `linalg.generic` ops:
+          S_dec   = S * exp(g_t)
+          kv_mem  = sum_k(S_dec * k_t)
+          delta   = (v_t - kv_mem) * beta_t
+          S_next  = S_dec + k_t * delta
+          y_t     = sum_k(S_next * q_t)
+    """
+    q_in_ty = f"tensor<1x?x{hk}x{dk}x{in_dt}>"
+    k_in_ty = f"tensor<1x?x{hk}x{dk}x{in_dt}>"
+    v_in_ty = f"tensor<1x?x{hv}x{dv}x{in_dt}>"
+    g_in_ty = f"tensor<1x?x{hv}xf32>"
+    b_in_ty = f"tensor<1x?x{hv}x{in_dt}>"
+    st_ty = f"tensor<1x{hv}x{dk}x{dv}xf32>"
+    out_ty = f"tensor<1x?x{hv}x{dv}x{in_dt}>"
+
+    q_f32_ty = f"tensor<1x?x{hv}x{dk}xf32>"
+    v_f32_ty = f"tensor<1x?x{hv}x{dv}xf32>"
+    b_f32_ty = f"tensor<1x?x{hv}xf32>"
+    scale_val = dk ** -0.5
+
+    lines = [
+        f"  func.func private @{fn_name}(%q_in: {q_in_ty}, %k_in: {k_in_ty}, %v_in: {v_in_ty}, %g_in: {g_in_ty}, %b_in: {b_in_ty}, %st_in: {st_ty}) -> ({out_ty}, {st_ty}) {{",
+        "    %c0 = arith.constant 0 : index",
+        "    %c1 = arith.constant 1 : index",
+        "    %zero = arith.constant 0.000000e+00 : f32",
+        f"    %scale = arith.constant {scale_val:.9e} : f32",
+        f"    %eps = arith.constant {eps:.9e} : f32",
+        f"    %seq = tensor.dim %q_in, %c1 : {q_in_ty}",
+    ]
+
+    # Helper to promote 4D [1, ?, H, D] to f32 (handling optional GVA head repeat hk -> hv)
+    def _emit_cast_4d(src: str, src_ty: str, dst: str, dst_h: int, src_h: int, dim: int) -> None:
+        dst_ty = f"tensor<1x?x{dst_h}x{dim}xf32>"
+        if src_h == dst_h and in_dt == "f32":
+            lines.append(f"    {dst} = tensor.cast {src} : {src_ty} to {dst_ty}")
+            return
+        if src_h == dst_h:
+            lines.extend(
+                [
+                    f"    {dst}_e = tensor.empty(%seq) : {dst_ty}",
+                    f"    {dst} = linalg.generic {{",
+                    "      indexing_maps = [affine_map<(b, s, h, d) -> (b, s, h, d)>, affine_map<(b, s, h, d) -> (b, s, h, d)>],",
+                    '      iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+                    f"    }} ins({src} : {src_ty}) outs({dst}_e : {dst_ty}) {{",
+                    f"    ^bb0(%x: {in_dt}, %o: f32):",
+                    f"      %xf = arith.extf %x : {in_dt} to f32",
+                    "      linalg.yield %xf : f32",
+                    f"    }} -> {dst_ty}",
+                ]
+            )
+        else:
+            rep = dst_h // src_h
+            exp_ty = f"tensor<1x?x{src_h}x{rep}x{dim}xf32>"
+            lines.extend(
+                [
+                    f"    {dst}_e5 = tensor.empty(%seq) : {exp_ty}",
+                    f"    {dst}_5 = linalg.generic {{",
+                    "      indexing_maps = [affine_map<(b, s, h, r, d) -> (b, s, h, d)>, affine_map<(b, s, h, r, d) -> (b, s, h, r, d)>],",
+                    '      iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]',
+                    f"    }} ins({src} : {src_ty}) outs({dst}_e5 : {exp_ty}) {{",
+                    f"    ^bb0(%x: {in_dt}, %o: f32):",
+                    f"      %xf = arith.extf %x : {in_dt} to f32" if in_dt != "f32" else "      %xf = arith.addf %x, %zero : f32",
+                    "      linalg.yield %xf : f32",
+                    f"    }} -> {exp_ty}",
+                    f"    {dst} = tensor.collapse_shape {dst}_5 [[0], [1], [2, 3], [4]] : {exp_ty} into {dst_ty}",
+                ]
+            )
+
+    _emit_cast_4d("%q_in", q_in_ty, "%q_raw", hv, hk, dk)
+    _emit_cast_4d("%k_in", k_in_ty, "%k_raw", hv, hk, dk)
+    _emit_cast_4d("%v_in", v_in_ty, "%v_f32", hv, hv, dv)
+
+    # Promote beta [1, ?, hv] to f32
+    if in_dt == "f32":
+        lines.append(f"    %b_f32 = tensor.cast %b_in : {b_in_ty} to {b_f32_ty}")
+    else:
+        lines.extend(
+            [
+                f"    %b_e = tensor.empty(%seq) : {b_f32_ty}",
+                "    %b_f32 = linalg.generic {",
+                "      indexing_maps = [affine_map<(b, s, h) -> (b, s, h)>, affine_map<(b, s, h) -> (b, s, h)>],",
+                '      iterator_types = ["parallel", "parallel", "parallel"]',
+                f"    }} ins(%b_in : {b_in_ty}) outs(%b_e : {b_f32_ty}) {{",
+                f"    ^bb0(%x: {in_dt}, %o: f32):",
+                f"      %xf = arith.extf %x : {in_dt} to f32",
+                "      linalg.yield %xf : f32",
+                f"    }} -> {b_f32_ty}",
+            ]
+        )
+
+    # Optional L2 normalization + query scaling
+    if use_l2norm:
+        red_ty = f"tensor<1x?x{hv}xf32>"
+        for prefix, src, apply_scale in (("%q", "%q_raw", True), ("%k", "%k_raw", False)):
+            lines.extend(
+                [
+                    f"    {prefix}_red_e = tensor.empty(%seq) : {red_ty}",
+                    f"    {prefix}_red_0 = linalg.fill ins(%zero : f32) outs({prefix}_red_e : {red_ty}) -> {red_ty}",
+                    f"    {prefix}_sq = linalg.generic {{",
+                    "      indexing_maps = [affine_map<(b, s, h, d) -> (b, s, h, d)>, affine_map<(b, s, h, d) -> (b, s, h)>],",
+                    '      iterator_types = ["parallel", "parallel", "parallel", "reduction"]',
+                    f"    }} ins({src} : {q_f32_ty}) outs({prefix}_red_0 : {red_ty}) {{",
+                    "    ^bb0(%x: f32, %acc: f32):",
+                    "      %sq = arith.mulf %x, %x : f32",
+                    "      %s = arith.addf %acc, %sq : f32",
+                    "      linalg.yield %s : f32",
+                    f"    }} -> {red_ty}",
+                    f"    {prefix}_norm_e = tensor.empty(%seq) : {q_f32_ty}",
+                    f"    {prefix}_f32 = linalg.generic {{",
+                    "      indexing_maps = [affine_map<(b, s, h, d) -> (b, s, h, d)>, affine_map<(b, s, h, d) -> (b, s, h)>, affine_map<(b, s, h, d) -> (b, s, h, d)>],",
+                    '      iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+                    f"    }} ins({src}, {prefix}_sq : {q_f32_ty}, {red_ty}) outs({prefix}_norm_e : {q_f32_ty}) {{",
+                    "    ^bb0(%x: f32, %sq: f32, %o: f32):",
+                    "      %se = arith.addf %sq, %eps : f32",
+                    "      %inv = math.rsqrt %se : f32",
+                    "      %xn = arith.mulf %x, %inv : f32",
+                    "      %xf = arith.mulf %xn, %scale : f32" if apply_scale else "      %xf = arith.addf %xn, %zero : f32",
+                    "      linalg.yield %xf : f32",
+                    f"    }} -> {q_f32_ty}",
+                ]
+            )
+    else:
+        lines.extend(
+            [
+                f"    %q_sc_e = tensor.empty(%seq) : {q_f32_ty}",
+                "    %q_f32 = linalg.generic {",
+                "      indexing_maps = [affine_map<(b, s, h, d) -> (b, s, h, d)>, affine_map<(b, s, h, d) -> (b, s, h, d)>],",
+                '      iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+                f"    }} ins(%q_raw : {q_f32_ty}) outs(%q_sc_e : {q_f32_ty}) {{",
+                "    ^bb0(%x: f32, %o: f32):",
+                "      %xf = arith.mulf %x, %scale : f32",
+                "      linalg.yield %xf : f32",
+                f"    }} -> {q_f32_ty}",
+                f"    %k_f32 = tensor.cast %k_raw : {q_f32_ty} to {q_f32_ty}",
+            ]
+        )
+
+    # Recurrent scan loop over dynamic `%seq` with static inner shapes!
+    qk_step_ty = f"tensor<1x{hv}x{dk}xf32>"
+    v_step_ty = f"tensor<1x{hv}x{dv}xf32>"
+    gb_step_ty = f"tensor<1x{hv}xf32>"
+    lines.extend(
+        [
+            f"    %out_init = tensor.empty(%seq) : {v_f32_ty}",
+            f"    %st_final, %out_f32 = scf.for %t = %c0 to %seq step %c1 iter_args(%st = %st_in, %acc = %out_init) -> ({st_ty}, {v_f32_ty}) {{",
+            f"      %qt = tensor.extract_slice %q_f32[0, %t, 0, 0] [1, 1, {hv}, {dk}] [1, 1, 1, 1] : {q_f32_ty} to {qk_step_ty}",
+            f"      %kt = tensor.extract_slice %k_f32[0, %t, 0, 0] [1, 1, {hv}, {dk}] [1, 1, 1, 1] : {q_f32_ty} to {qk_step_ty}",
+            f"      %vt = tensor.extract_slice %v_f32[0, %t, 0, 0] [1, 1, {hv}, {dv}] [1, 1, 1, 1] : {v_f32_ty} to {v_step_ty}",
+            f"      %gt = tensor.extract_slice %g_in[0, %t, 0] [1, 1, {hv}] [1, 1, 1] : {g_in_ty} to {gb_step_ty}",
+            f"      %bt = tensor.extract_slice %b_f32[0, %t, 0] [1, 1, {hv}] [1, 1, 1] : {b_f32_ty} to {gb_step_ty}",
+            f"      %st_dec_e = tensor.empty() : {st_ty}",
+            "      %st_dec = linalg.generic {",
+            "        indexing_maps = [affine_map<(b, h, k, v) -> (b, h, k, v)>, affine_map<(b, h, k, v) -> (b, h)>, affine_map<(b, h, k, v) -> (b, h, k, v)>],",
+            '        iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+            f"      }} ins(%st, %gt : {st_ty}, {gb_step_ty}) outs(%st_dec_e : {st_ty}) {{",
+            "      ^bb0(%s: f32, %g: f32, %o: f32):",
+            "        %eg = math.exp %g : f32",
+            "        %sd = arith.mulf %s, %eg : f32",
+            "        linalg.yield %sd : f32",
+            f"      }} -> {st_ty}",
+            f"      %kvm_e = tensor.empty() : {v_step_ty}",
+            f"      %kvm_0 = linalg.fill ins(%zero : f32) outs(%kvm_e : {v_step_ty}) -> {v_step_ty}",
+            "      %kv_mem = linalg.generic {",
+            "        indexing_maps = [affine_map<(b, h, k, v) -> (b, h, k, v)>, affine_map<(b, h, k, v) -> (b, h, k)>, affine_map<(b, h, k, v) -> (b, h, v)>],",
+            '        iterator_types = ["parallel", "parallel", "reduction", "parallel"]',
+            f"      }} ins(%st_dec, %kt : {st_ty}, {qk_step_ty}) outs(%kvm_0 : {v_step_ty}) {{",
+            "      ^bb0(%s: f32, %k: f32, %a: f32):",
+            "        %p = arith.mulf %s, %k : f32",
+            "        %r = arith.addf %a, %p : f32",
+            "        linalg.yield %r : f32",
+            f"      }} -> {v_step_ty}",
+            f"      %delta_e = tensor.empty() : {v_step_ty}",
+            "      %delta = linalg.generic {",
+            "        indexing_maps = [affine_map<(b, h, v) -> (b, h, v)>, affine_map<(b, h, v) -> (b, h, v)>, affine_map<(b, h, v) -> (b, h)>, affine_map<(b, h, v) -> (b, h, v)>],",
+            '        iterator_types = ["parallel", "parallel", "parallel"]',
+            f"      }} ins(%vt, %kv_mem, %bt : {v_step_ty}, {v_step_ty}, {gb_step_ty}) outs(%delta_e : {v_step_ty}) {{",
+            "      ^bb0(%v: f32, %m: f32, %beta: f32, %o: f32):",
+            "        %diff = arith.subf %v, %m : f32",
+            "        %d = arith.mulf %diff, %beta : f32",
+            "        linalg.yield %d : f32",
+            f"      }} -> {v_step_ty}",
+            f"      %st_next_e = tensor.empty() : {st_ty}",
+            "      %st_next = linalg.generic {",
+            "        indexing_maps = [affine_map<(b, h, k, v) -> (b, h, k, v)>, affine_map<(b, h, k, v) -> (b, h, k)>, affine_map<(b, h, k, v) -> (b, h, v)>, affine_map<(b, h, k, v) -> (b, h, k, v)>],",
+            '        iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+            f"      }} ins(%st_dec, %kt, %delta : {st_ty}, {qk_step_ty}, {v_step_ty}) outs(%st_next_e : {st_ty}) {{",
+            "      ^bb0(%sd: f32, %k: f32, %d: f32, %o: f32):",
+            "        %upd = arith.mulf %k, %d : f32",
+            "        %sn = arith.addf %sd, %upd : f32",
+            "        linalg.yield %sn : f32",
+            f"      }} -> {st_ty}",
+            f"      %yt_e = tensor.empty() : {v_step_ty}",
+            f"      %yt_0 = linalg.fill ins(%zero : f32) outs(%yt_e : {v_step_ty}) -> {v_step_ty}",
+            "      %yt = linalg.generic {",
+            "        indexing_maps = [affine_map<(b, h, k, v) -> (b, h, k, v)>, affine_map<(b, h, k, v) -> (b, h, k)>, affine_map<(b, h, k, v) -> (b, h, v)>],",
+            '        iterator_types = ["parallel", "parallel", "reduction", "parallel"]',
+            f"      }} ins(%st_next, %qt : {st_ty}, {qk_step_ty}) outs(%yt_0 : {v_step_ty}) {{",
+            "      ^bb0(%s: f32, %q: f32, %a: f32):",
+            "        %p = arith.mulf %s, %q : f32",
+            "        %r = arith.addf %a, %p : f32",
+            "        linalg.yield %r : f32",
+            f"      }} -> {v_step_ty}",
+            f"      %acc_next = tensor.insert_slice %yt into %acc[0, %t, 0, 0] [1, 1, {hv}, {dv}] [1, 1, 1, 1] : {v_step_ty} into {v_f32_ty}",
+            f"      scf.yield %st_next, %acc_next : {st_ty}, {v_f32_ty}",
+            "    }",
+        ]
+    )
+
+    if in_dt == "f32":
+        lines.append(f"    return %out_f32, %st_final : {out_ty}, {st_ty}")
+    else:
+        lines.extend(
+            [
+                f"    %out_cast_e = tensor.empty(%seq) : {out_ty}",
+                "    %out_cast = linalg.generic {",
+                "      indexing_maps = [affine_map<(b, s, h, d) -> (b, s, h, d)>, affine_map<(b, s, h, d) -> (b, s, h, d)>],",
+                '      iterator_types = ["parallel", "parallel", "parallel", "parallel"]',
+                f"    }} ins(%out_f32 : {v_f32_ty}) outs(%out_cast_e : {out_ty}) {{",
+                f"    ^bb0(%x: f32, %o: {in_dt}):",
+                f"      %xc = arith.truncf %x : f32 to {in_dt}",
+                f"      linalg.yield %xc : {in_dt}",
+                f"    }} -> {out_ty}",
+                f"    return %out_cast, %st_final : {out_ty}, {st_ty}",
+            ]
+        )
+    lines.append("  }")
+    return "\n".join(lines)
 
 
 def _sanitize_global_sym(key: str) -> str:
@@ -157,15 +462,26 @@ def lower_llm_mlir_to_iree(
             dense_str = _format_dense_floats(canonical_meta["inline_data"])
             inline_buffer_consts[raw_key] = (f"dense<{dense_str}>", builtin_ty)
         else:
+            shard_dt = canonical_meta.get("dtype")
+            if shard_dt:
+                dims_part = builtin_ty[len("tensor<") : -1].rsplit("x", 1)
+                shard_bty = (
+                    f"tensor<{dims_part[0]}x{shard_dt}>"
+                    if len(dims_part) == 2
+                    else f"tensor<{shard_dt}>"
+                )
+            else:
+                shard_bty = builtin_ty
             gsym = _sanitize_global_sym(canonical_key)
             if gsym not in global_decls:
                 global_decls[gsym] = (
-                    f'  util.global private @{gsym} = #flow.parameter.named<"{opts.parameter_scope}"::"{canonical_key}"> : {builtin_ty}'
+                    f'  util.global private @{gsym} = #flow.parameter.named<"{opts.parameter_scope}"::"{canonical_key}"> : {shard_bty}'
                 )
 
     # Pass 2: Parse and lower each `llm.stage` into a public `func.func`
     lines = llm_mlir.splitlines()
     func_blocks: list[str] = []
+    helper_funcs: dict[str, str] = {}
     i = 0
     n_lines = len(lines)
 
@@ -220,6 +536,7 @@ def lower_llm_mlir_to_iree(
                 inline_buffer_consts=inline_buffer_consts,
                 opts=opts,
                 max_seq=max_seq,
+                helper_funcs=helper_funcs,
             )
         )
 
@@ -283,6 +600,9 @@ def lower_llm_mlir_to_iree(
     if global_decls:
         out_lines.extend(global_decls.values())
         out_lines.append("")
+    if helper_funcs:
+        out_lines.append("\n\n".join(helper_funcs.values()))
+        out_lines.append("")
     out_lines.append("\n\n".join(func_blocks))
     out_lines.append("}")
     return "\n".join(out_lines) + "\n"
@@ -298,8 +618,13 @@ def _lower_single_stage(
     inline_buffer_consts: dict[str, tuple[str, str]],
     opts: IREELoweringOptions,
     max_seq: int,
+    helper_funcs: dict[str, str] | None = None,
 ) -> str:
     has_kv_cache = any("!llm.kv_cache<" in line for line in raw_arg_lines)
+    has_any_state = has_kv_cache or any(
+        ("!llm.conv_state<" in line or "!llm.recurrent_state<" in line)
+        for line in raw_arg_lines
+    )
     func_args: list[str] = []
     entry_Lines: list[str] = (
         [
@@ -317,8 +642,8 @@ def _lower_single_stage(
     inserted_start_pos = False
 
     # Convert stage arguments:
-    # - For stateful stages (with !llm.kv_cache): replace batch_offset / slot_mapping
-    #   with `%start_pos_i64 : i64` and convert !llm.kv_cache -> tensor<2x1xH_kvxMaxSeqxDxT>.
+    # - For stateful stages (KV/conv/recurrent states): replace batch_offset / slot_mapping
+    #   with `%start_pos_i64 : i64` and convert state handles -> builtin tensors.
     # - For stateless stages (e.g. modality_encoder, projector, lm_head): preserve all
     #   !torch.vtensor arguments (including batch_offset/cu_seqlens for llm.token_select).
     for arg_line in raw_arg_lines:
@@ -332,18 +657,19 @@ def _lower_single_stage(
             decl_part = arg_line
         ssa_name, ty_str = [x.strip() for x in decl_part.split(":", 1)]
 
-        if has_kv_cache and "batch_offset" in port_part:
+        if has_any_state and "batch_offset" in port_part:
             if not inserted_start_pos:
                 func_args.append("%start_pos_i64: i64")
-                entry_Lines.append(
-                    "    %start_pos_raw = arith.index_cast %start_pos_i64 : i64 to index"
-                )
-                entry_Lines.append(
-                    f"    %start_pos = util.assume.int %start_pos_raw<umin = 0, umax = {max_seq}> : index"
-                )
+                if has_kv_cache:
+                    entry_Lines.append(
+                        "    %start_pos_raw = arith.index_cast %start_pos_i64 : i64 to index"
+                    )
+                    entry_Lines.append(
+                        f"    %start_pos = util.assume.int %start_pos_raw<umin = 0, umax = {max_seq}> : index"
+                    )
                 inserted_start_pos = True
             continue
-        if has_kv_cache and "slot_mapping" in port_part:
+        if has_any_state and "slot_mapping" in port_part:
             continue
 
         if ty_str.startswith("!torch.vtensor<"):
@@ -359,6 +685,12 @@ def _lower_single_stage(
             b_ty, heads, head_dim, dt, win = _kv_cache_to_builtin(ty_str, max_seq)
             func_args.append(f"{ssa_name}: {b_ty}")
             kv_state_info[ssa_name] = (b_ty, heads, head_dim, dt, win)
+        elif ty_str.startswith("!llm.conv_state<"):
+            b_ty, _, _, _ = _conv_state_to_builtin(ty_str)
+            func_args.append(f"{ssa_name}: {b_ty}")
+        elif ty_str.startswith("!llm.recurrent_state<"):
+            b_ty, _, _, _ = _recurrent_state_to_builtin(ty_str)
+            func_args.append(f"{ssa_name}: {b_ty}")
         else:
             raise ValueError(f"Unsupported stage argument type in IREE lowering: {ty_str!r}")
 
@@ -375,6 +707,14 @@ def _lower_single_stage(
             func_results.append(b_ty)
         elif ty_part.startswith("!llm.kv_cache<"):
             b_ty, _, _, _, _ = _kv_cache_to_builtin(ty_part, max_seq)
+            res_vtensor_info.append(None)
+            func_results.append(b_ty)
+        elif ty_part.startswith("!llm.conv_state<"):
+            b_ty, _, _, _ = _conv_state_to_builtin(ty_part)
+            res_vtensor_info.append(None)
+            func_results.append(b_ty)
+        elif ty_part.startswith("!llm.recurrent_state<"):
+            b_ty, _, _, _ = _recurrent_state_to_builtin(ty_part)
             res_vtensor_info.append(None)
             func_results.append(b_ty)
         else:
@@ -463,20 +803,56 @@ def _lower_single_stage(
         if stripped == "}":
             continue
 
-        # 3. llm.weight_ref -> util.global.load (or inline arith.constant for tiny buffers)
+        # 3. llm.weight_ref -> util.global.load (auto-casting if shard dtype differs from requested dtype)
         wm = _WEIGHT_REF_RE.match(raw_line)
         if wm:
             w_ssa, raw_key, wty = wm.groups()
             b_ty = _weight_to_builtin(wty)
-            b_ssa = f"{w_ssa}_b_{_next_id()}"
+            n = _next_id()
+            b_ssa = f"{w_ssa}_b_{n}"
             if raw_key in inline_buffer_consts:
                 dense_attr, c_ty = inline_buffer_consts[raw_key]
                 out_body.append(f"    {b_ssa} = arith.constant {dense_attr} : {c_ty}")
             else:
                 meta = weights_meta.get(raw_key, {})
                 canonical_key = meta.get("tied_to", raw_key)
+                cmeta = weights_meta.get(canonical_key, meta)
                 gsym = _sanitize_global_sym(canonical_key)
-                out_body.append(f"    {b_ssa} = util.global.load @{gsym} : {b_ty}")
+                req_parts = b_ty[len("tensor<") : -1].split("x")
+                req_dt = req_parts[-1]
+                dims = req_parts[:-1]
+                shard_dt = cmeta.get("dtype", req_dt)
+                shard_bty = (
+                    f"tensor<{'x'.join(dims)}x{shard_dt}>" if dims else f"tensor<{shard_dt}>"
+                )
+                if shard_dt == req_dt:
+                    out_body.append(f"    {b_ssa} = util.global.load @{gsym} : {b_ty}")
+                else:
+                    raw_ssa = f"{w_ssa}_raw_{n}"
+                    empty_ssa = f"{w_ssa}_ce_{n}"
+                    rank = len(dims)
+                    idx_vars = ", ".join(f"d{k}" for k in range(rank))
+                    iter_tys = ", ".join('"parallel"' for _ in range(rank))
+                    amap = f"affine_map<({idx_vars}) -> ({idx_vars})>"
+                    cast_op = (
+                        "arith.truncf"
+                        if (shard_dt == "f32" and req_dt in ("bf16", "f16"))
+                        else "arith.extf"
+                    )
+                    out_body.extend(
+                        [
+                            f"    {raw_ssa} = util.global.load @{gsym} : {shard_bty}",
+                            f"    {empty_ssa} = tensor.empty() : {b_ty}",
+                            f"    {b_ssa} = linalg.generic {{",
+                            f"      indexing_maps = [{amap}, {amap}],",
+                            f"      iterator_types = [{iter_tys}]",
+                            f"    }} ins({raw_ssa} : {shard_bty}) outs({empty_ssa} : {b_ty}) {{",
+                            f"    ^bb0(%in_e: {shard_dt}, %out_e: {req_dt}):",
+                            f"      %c_e = {cast_op} %in_e : {shard_dt} to {req_dt}",
+                            f"      linalg.yield %c_e : {req_dt}",
+                            f"    }} -> {b_ty}",
+                        ]
+                    )
             weight_builtin_ssa[w_ssa] = (b_ssa, b_ty)
             continue
 
@@ -613,6 +989,115 @@ def _lower_single_stage(
                     f"    }} -> {q5_ty}",
                     f"    {out_4d} = tensor.collapse_shape {out_5d} [[0], [1, 2], [3], [4]] : {q5_ty} into {q_bty}",
                     f'    {out_ssa} = "torch_c.from_builtin_tensor"({out_4d}) : ({q_bty}) -> {out_vty}',
+                ]
+            )
+            continue
+
+        # 7a. llm.causal_conv1d -> streaming concat(conv_state, x) + depthwise conv1d + tail slice
+        ccm = _CAUSAL_CONV1D_RE.match(raw_line)
+        if ccm:
+            (
+                out_ssa,
+                st_next_ssa,
+                x_ssa,
+                w_ssa,
+                st_in_ssa,
+                _off_ssa,
+                x_vty,
+                w_vty,
+                cs_ty,
+                _off_ty,
+                out_vty,
+                _cs_out_ty,
+            ) = ccm.groups()
+            x_ssa = _remap_tok(x_ssa)
+            w_ssa = _remap_tok(w_ssa)
+            st_in_ssa = _remap_tok(st_in_ssa)
+            cs_bty, kernel, channels, dt = _conv_state_to_builtin(cs_ty)
+            st_vty = f"!torch.vtensor<[1,{channels},{kernel - 1}],{dt}>"
+            cat_vty = f"!torch.vtensor<[1,{channels},?],{dt}>"
+            n = _next_id()
+            out_body.extend(
+                [
+                    f'    %cc_st_{n} = "torch_c.from_builtin_tensor"({st_in_ssa}) : ({cs_bty}) -> {st_vty}',
+                    f'    %cc_list_{n} = "torch.prim.ListConstruct"(%cc_st_{n}, {x_ssa}) : ({st_vty}, {x_vty}) -> !torch.list<vtensor>',
+                    f'    %cc_c0_{n} = "torch.constant.int"() <{{value = 0 : i64}}> : () -> !torch.int',
+                    f'    %cc_c1_{n} = "torch.constant.int"() <{{value = 1 : i64}}> : () -> !torch.int',
+                    f'    %cc_c2_{n} = "torch.constant.int"() <{{value = 2 : i64}}> : () -> !torch.int',
+                    f'    %cc_cneg_{n} = "torch.constant.int"() <{{value = {-(kernel - 1)} : i64}}> : () -> !torch.int',
+                    f'    %cc_grp_{n} = "torch.constant.int"() <{{value = {channels} : i64}}> : () -> !torch.int',
+                    f'    %cc_none_{n} = "torch.constant.none"() : () -> !torch.none',
+                    f'    %cc_cat_{n} = "torch.aten.cat"(%cc_list_{n}, %cc_c2_{n}) : (!torch.list<vtensor>, !torch.int) -> {cat_vty}',
+                    f'    %cc_stride_{n} = "torch.prim.ListConstruct"(%cc_c1_{n}) : (!torch.int) -> !torch.list<int>',
+                    f'    %cc_pad_{n} = "torch.prim.ListConstruct"(%cc_c0_{n}) : (!torch.int) -> !torch.list<int>',
+                    f'    %cc_dil_{n} = "torch.prim.ListConstruct"(%cc_c1_{n}) : (!torch.int) -> !torch.list<int>',
+                    f'    {out_ssa} = "torch.aten.conv1d"(%cc_cat_{n}, {w_ssa}, %cc_none_{n}, %cc_stride_{n}, %cc_pad_{n}, %cc_dil_{n}, %cc_grp_{n}) : ({cat_vty}, {w_vty}, !torch.none, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.int) -> {out_vty}',
+                    f'    %cc_next_vt_{n} = "torch.aten.slice.Tensor"(%cc_cat_{n}, %cc_c2_{n}, %cc_cneg_{n}, %cc_none_{n}, %cc_c1_{n}) : ({cat_vty}, !torch.int, !torch.int, !torch.none, !torch.int) -> {st_vty}',
+                    f'    {st_next_ssa} = "torch_c.to_builtin_tensor"(%cc_next_vt_{n}) : ({st_vty}) -> {cs_bty}',
+                ]
+            )
+            continue
+
+        # 7a2. llm.gdn_chunk / llm.gdn_recurrent -> call shared pure-Linalg + scf.for GDN helper
+        gm = _GDN_OP_RE.match(raw_line)
+        if gm:
+            (
+                out_ssa,
+                st_next_ssa,
+                _gdn_kind,
+                in_args_str,
+                st_in_ssa,
+                _off_ssa,
+                props_str,
+                in_tys_str,
+                out_vty,
+                rs_ty,
+            ) = gm.groups()
+            in_ssas = [_remap_tok(x.strip()) for x in in_args_str.split(",")]
+            st_in_ssa = _remap_tok(st_in_ssa)
+            all_in_tys = _split_top_level_types(in_tys_str)
+            # First 5 inputs: (q, k, v, g, beta)
+            q_vty, k_vty, v_vty, g_vty, b_vty = all_in_tys[:5]
+            q_bty, q_dims, in_dt = _vtensor_to_builtin(q_vty)
+            k_bty, k_dims, _ = _vtensor_to_builtin(k_vty)
+            v_bty, v_dims, _ = _vtensor_to_builtin(v_vty)
+            g_bty, _, _ = _vtensor_to_builtin(g_vty)
+            b_bty, _, _ = _vtensor_to_builtin(b_vty)
+            out_bty, _, _ = _vtensor_to_builtin(out_vty)
+            st_bty, _mode, st_dims, _st_dt = _recurrent_state_to_builtin(rs_ty)
+
+            hk, dk = int(k_dims[2]), int(k_dims[3])
+            hv, dv = int(v_dims[2]), int(v_dims[3])
+            props = props_str or ""
+            use_l2 = "use_qk_l2norm = false" not in props
+            eps_m = re.search(r"eps\s*=\s*([0-9.eE+-]+)", props)
+            eps_val = float(eps_m.group(1)) if eps_m else 1e-6
+
+            fn_name = f"__gdn_step_{hk}_{hv}_{dk}_{dv}_{in_dt}_{'l2' if use_l2 else 'raw'}"
+            if helper_funcs is not None and fn_name not in helper_funcs:
+                helper_funcs[fn_name] = _build_gdn_helper_mlir(
+                    fn_name,
+                    hk=hk,
+                    hv=hv,
+                    dk=dk,
+                    dv=dv,
+                    in_dt=in_dt,
+                    use_l2norm=use_l2,
+                    eps=eps_val,
+                )
+
+            n = _next_id()
+            qb, kb, vb, gb, bb = (f"%gdn_q_{n}", f"%gdn_k_{n}", f"%gdn_v_{n}", f"%gdn_g_{n}", f"%gdn_b_{n}")
+            out_b = f"%gdn_out_b_{n}"
+            out_body.extend(
+                [
+                    f'    {qb} = "torch_c.to_builtin_tensor"({in_ssas[0]}) : ({q_vty}) -> {q_bty}',
+                    f'    {kb} = "torch_c.to_builtin_tensor"({in_ssas[1]}) : ({k_vty}) -> {k_bty}',
+                    f'    {vb} = "torch_c.to_builtin_tensor"({in_ssas[2]}) : ({v_vty}) -> {v_bty}',
+                    f'    {gb} = "torch_c.to_builtin_tensor"({in_ssas[3]}) : ({g_vty}) -> {g_bty}',
+                    f'    {bb} = "torch_c.to_builtin_tensor"({in_ssas[4]}) : ({b_vty}) -> {b_bty}',
+                    f"    {out_b}, {st_next_ssa} = func.call @{fn_name}({qb}, {kb}, {vb}, {gb}, {bb}, {st_in_ssa}) : ({q_bty}, {k_bty}, {v_bty}, {g_bty}, {b_bty}, {st_bty}) -> ({out_bty}, {st_bty})",
+                    f'    {out_ssa} = "torch_c.from_builtin_tensor"({out_b}) : ({out_bty}) -> {out_vty}',
                 ]
             )
             continue

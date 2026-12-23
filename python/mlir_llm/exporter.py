@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .analysis.loop_reroll import generalize_static_fx_graph
 from .config import LLMExportConfig, LayerSpec, StageRole
 from .frontend.torch_mlir_bridge import TorchMLIRImportOptions, TorchMLIRImporter
 from .frontend.transformers_bridge import (
@@ -151,6 +152,68 @@ def _resolve_mrope_spec(text_cfg: Any) -> tuple[int, tuple[int, ...] | None, boo
     if getattr(text_cfg, "use_mrope", False):
         return 3, (16, 24, 24), False
     return 1, None, False
+
+
+def _export_with_reroll_fallback(
+    wrapper: Any,
+    args: tuple[Any, ...],
+    *,
+    dynamic_shapes: dict[str, Any],
+    max_ctx: int,
+    fallback_seq_len: int = 130,
+    prefer_static_reroll: bool = False,
+) -> tuple[Any, bool]:
+    """Exports `wrapper` with dynamic sequence dim, falling back to Strategy-2 K=3 static
+    capture + symbolic generalization when dynamic Python loops (e.g. GDN) block tracing.
+
+    Returns `(exported_program, used_static_reroll)`.
+    """
+    import torch
+
+    if not prefer_static_reroll:
+        try:
+            ep = torch.export.export(
+                wrapper,
+                args,
+                dynamic_shapes=dynamic_shapes,
+                strict=False,
+            )
+            return ep, False
+        except Exception:
+            pass
+
+    # Strategy 2: Capture at fixed small K=3 chunks (e.g. T=130 -> num_chunks=3, pad=62)
+    # so Python `for` loops trace cleanly, then promote concrete seq dims back to SymInt.
+    resized_args: list[Any] = []
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.ndim == 2 and arg.dtype in (torch.int64, torch.int32):
+                resized_args.append(
+                    torch.arange(fallback_seq_len, device=arg.device, dtype=arg.dtype).unsqueeze(0)
+                    if arg.max().item() > 0 or arg.shape[1] > 1
+                    else torch.zeros((arg.shape[0], fallback_seq_len), device=arg.device, dtype=arg.dtype)
+                )
+            elif arg.ndim == 3 and arg.dtype in (torch.int64, torch.int32):
+                p_1d = torch.arange(fallback_seq_len, device=arg.device, dtype=arg.dtype)
+                resized_args.append(
+                    p_1d.view(1, 1, fallback_seq_len).expand(arg.shape[0], arg.shape[1], fallback_seq_len).clone()
+                )
+            elif arg.ndim == 3 and arg.is_floating_point():
+                resized_args.append(
+                    torch.zeros((arg.shape[0], fallback_seq_len, arg.shape[2]), device=arg.device, dtype=arg.dtype)
+                )
+            else:
+                resized_args.append(arg)
+        else:
+            resized_args.append(arg)
+
+    ep_static = torch.export.export(wrapper, tuple(resized_args), strict=False)
+    ep_gen = generalize_static_fx_graph(
+        ep_static,
+        trace_seq_len=fallback_seq_len,
+        max_seq_len=max_ctx,
+    )
+    return ep_gen, True
 
 
 @dataclass
@@ -605,11 +668,11 @@ class LLMExporter:
         pos = lm_in["position_ids"]
         emb = lm_in["inputs_embeds"]
         pos_seq_axis = pos.ndim - 1
-        ep_lm = torch.export.export(
+        ep_lm, used_reroll = _export_with_reroll_fallback(
             _PureLM(lm_comp.module),
             (emb, pos),
             dynamic_shapes={"inputs_embeds": {1: seq_dim}, "position_ids": {pos_seq_axis: seq_dim}},
-            strict=False,
+            max_ctx=max_ctx,
         )
         lm_mlir, lm_meta, lm_analysis = converter.convert_stage(
             ep_lm,
@@ -662,11 +725,12 @@ class LLMExporter:
                     return self.head(h) if self.head is not None else h
 
             sample_ids = torch.zeros((1, emb.shape[1]), dtype=torch.long, device=emb.device)
-            ep_dec = torch.export.export(
+            ep_dec, _ = _export_with_reroll_fallback(
                 _PureDecodeLM(lm_backbone, head_mod),
                 (sample_ids, pos),
                 dynamic_shapes={"input_ids": {1: seq_dim}, "position_ids": {pos_seq_axis: seq_dim}},
-                strict=False,
+                max_ctx=max_ctx,
+                prefer_static_reroll=used_reroll,
             )
             head_key_override = {
                 f"{lm_prefix}.head.weight": (
@@ -776,11 +840,11 @@ class LLMExporter:
 
         wrapper = _PureForwardWrapper(submod)
         seq_dim = torch.export.Dim("seq", min=2, max=max_ctx)
-        ep = torch.export.export(
+        ep, _ = _export_with_reroll_fallback(
             wrapper,
             (input_ids, position_ids),
             dynamic_shapes={"input_ids": {1: seq_dim}, "position_ids": {1: seq_dim}},
-            strict=False,
+            max_ctx=max_ctx,
         )
         converter = FXToLLMDialectConverter(self.config)
         synthesized = converter.convert(

@@ -283,16 +283,25 @@ class IREELLMRuntime:
         self._states = []
         dev = self._config.device
         for entry in self.manifest["state_table"]:
-            if entry["kind"] != "kv_cache":
-                raise NotImplementedError(
-                    f"Tier 1 IREE runtime currently supports kv_cache states, got {entry['kind']!r}"
-                )
-            heads = int(entry["heads"])
-            head_dim = int(entry["head_dim"])
+            kind = entry["kind"]
             np_dt = _mlir_dtype_to_np(entry["dtype"])
-            zeros = np.zeros(
-                (2, 1, heads, self.max_cache_len, head_dim), dtype=np_dt
-            )
+            if kind == "kv_cache":
+                heads = int(entry["heads"])
+                head_dim = int(entry["head_dim"])
+                zeros = np.zeros(
+                    (2, 1, heads, self.max_cache_len, head_dim), dtype=np_dt
+                )
+            elif kind == "conv_state":
+                channels = int(entry["channels"])
+                kernel_size = int(entry["kernel_size"])
+                zeros = np.zeros((1, channels, kernel_size - 1), dtype=np_dt)
+            elif kind == "recurrent_state":
+                shape = tuple(int(d) for d in entry["shape"])
+                zeros = np.zeros((1, *shape), dtype=np_dt)
+            else:
+                raise NotImplementedError(
+                    f"Tier 1 IREE runtime does not support state kind {kind!r}"
+                )
             self._states.append(ireert.asdevicearray(dev, zeros))
 
     @staticmethod

@@ -195,10 +195,15 @@ def _infer_layer_mixer(layer_regions: list[CrossTokenRegion]) -> str:
             if mode == "sliding_window":
                 return MixerKind.SLIDING_WINDOW.value
             return MixerKind.DENSE_ATTN.value
+        if reg.kind == "gdn":
+            return MixerKind.GDN.value
         if reg.kind == "causal_conv1d":
-            return MixerKind.MAMBA.value
+            continue
         if reg.kind == "recurrent_scan":
             return MixerKind.LINEAR_ATTN.value
+    for reg in layer_regions:
+        if reg.kind == "causal_conv1d":
+            return MixerKind.MAMBA.value
     return MixerKind.CUSTOM.value
 
 
@@ -639,11 +644,63 @@ class FXToLLMDialectConverter:
             elif reg.kind == "causal_conv1d":
                 x_n = reg.boundary_inputs["input"]
                 x_ssa, x_ty = node_to_ssa[x_n], node_to_ty[x_n]
+                w_n = reg.boundary_inputs.get("weight")
                 out_ssa = f"%{rid}_conv"
                 st_next = f"%{rid}_conv_st"
+                if w_n is not None:
+                    if w_n not in node_to_ssa and w_n in analysis.param_key_map:
+                        w_key = analysis.param_key_map[w_n]
+                        w_vty = _val_to_torch_mlir_type(w_n.meta.get("val"))
+                        w_lty = vtensor_to_weight_type(w_vty)
+                        wid = weight_counter[0]
+                        weight_counter[0] += 1
+                        w_ref = f"%w_{wid}"
+                        wt_ssa = f"%wt_{wid}"
+                        lines.append(f'{indent}{w_ref} = llm.weight_ref "{w_key}" : {w_lty}')
+                        lines.append(
+                            f"{indent}{wt_ssa} = builtin.unrealized_conversion_cast {w_ref} : "
+                            f"{w_lty} to {w_vty}"
+                        )
+                        node_to_ssa[w_n] = wt_ssa
+                        node_to_ty[w_n] = w_vty
+                    w_ssa, w_ty = node_to_ssa[w_n], node_to_ty[w_n]
+                    lines.append(
+                        f"{indent}{out_ssa}, {st_next} = llm.causal_conv1d {x_ssa}, {w_ssa}, {st_in}, %cu_seqlens : "
+                        f"({x_ty}, {w_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    )
+                else:
+                    lines.append(
+                        f"{indent}{out_ssa}, {st_next} = llm.causal_conv1d {x_ssa}, {st_in}, %cu_seqlens : "
+                        f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    )
+                state_ssa[st_id] = st_next
+                state_updated.add(st_id)
+                node_to_ssa[reg.anchor_node] = out_ssa
+                node_to_ty[reg.anchor_node] = out_ty
+
+            elif reg.kind == "gdn":
+                q_n = reg.boundary_inputs["query"]
+                k_n = reg.boundary_inputs["key"]
+                v_n = reg.boundary_inputs["value"]
+                g_n = reg.boundary_inputs["g"]
+                b_n = reg.boundary_inputs["beta"]
+                in_ssas = [node_to_ssa[n] for n in (q_n, k_n, v_n, g_n, b_n)]
+                in_tys = [node_to_ty[n] for n in (q_n, k_n, v_n, g_n, b_n)]
+                op_name = "llm.gdn_recurrent" if is_decode else "llm.gdn_chunk"
+                props: list[str] = []
+                if not is_decode and reg.attrs.get("chunk_size") is not None:
+                    props.append(f"chunk_size = {int(reg.attrs['chunk_size'])} : i64")
+                if reg.attrs.get("use_qk_l2norm") is not None:
+                    l2_lit = "true" if reg.attrs["use_qk_l2norm"] else "false"
+                    props.append(f"use_qk_l2norm = {l2_lit}")
+                if reg.attrs.get("eps") is not None:
+                    props.append(f"eps = {_format_mlir_f64(reg.attrs['eps'])} : f64")
+                prop_str = f" <{{{', '.join(props)}}}>" if props else ""
+                out_ssa = f"%{rid}_gdn"
+                st_next = f"%{rid}_gdn_st"
                 lines.append(
-                    f"{indent}{out_ssa}, {st_next} = llm.causal_conv1d {x_ssa}, {st_in}, %cu_seqlens : "
-                    f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    f"{indent}{out_ssa}, {st_next} = {op_name} ({', '.join(in_ssas)}), {st_in}, %cu_seqlens{prop_str} : "
+                    f"({', '.join(in_tys)}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
                 )
                 state_ssa[st_id] = st_next
                 state_updated.add(st_id)
@@ -651,15 +708,31 @@ class FXToLLMDialectConverter:
                 node_to_ty[reg.anchor_node] = out_ty
 
             elif reg.kind == "recurrent_scan":
-                x_n = reg.boundary_inputs["input"]
-                x_ssa, x_ty = node_to_ssa[x_n], node_to_ty[x_n]
-                op_name = "llm.gdn_recurrent" if is_decode else "llm.gdn_chunk"
-                out_ssa = f"%{rid}_rec"
-                st_next = f"%{rid}_rec_st"
-                lines.append(
-                    f"{indent}{out_ssa}, {st_next} = {op_name} {x_ssa}, {st_in}, %cu_seqlens : "
-                    f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
-                )
+                if "rerolled_loop" in reg.attrs:
+                    # Generic rerolled scan loop -> `llm.recurrent_scan` with nested step body
+                    sl = reg.attrs["rerolled_loop"]
+                    scan_keys = sorted(reg.boundary_inputs.keys())
+                    scan_nodes = [reg.boundary_inputs[k] for k in scan_keys]
+                    scan_ssas = [node_to_ssa[n] for n in scan_nodes]
+                    scan_tys = [node_to_ty[n] for n in scan_nodes]
+                    scan_dim = int(reg.attrs.get("scan_dim", sl.scan_dim))
+                    out_ssa = f"%{rid}_scan"
+                    st_next = f"%{rid}_scan_st"
+                    lines.append(
+                        f"{indent}{out_ssa}, {st_next} = llm.recurrent_scan ({', '.join(scan_ssas)}) "
+                        f"init({st_in}), %cu_seqlens <{{scan_dim = {scan_dim} : i64}}> : "
+                        f"({', '.join(scan_tys)}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    )
+                else:
+                    x_n = reg.boundary_inputs["input"]
+                    x_ssa, x_ty = node_to_ssa[x_n], node_to_ty[x_n]
+                    op_name = "llm.gdn_recurrent" if is_decode else "llm.gdn_chunk"
+                    out_ssa = f"%{rid}_rec"
+                    st_next = f"%{rid}_rec_st"
+                    lines.append(
+                        f"{indent}{out_ssa}, {st_next} = {op_name} ({x_ssa}), {st_in}, %cu_seqlens : "
+                        f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    )
                 state_ssa[st_id] = st_next
                 state_updated.add(st_id)
                 node_to_ssa[reg.anchor_node] = out_ssa

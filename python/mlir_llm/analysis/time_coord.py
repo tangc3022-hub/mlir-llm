@@ -57,8 +57,8 @@ def _get_val_shape_dtype(node: Any) -> tuple[tuple[Any, ...] | None, str | None]
 def _is_symbolic_or_matches_seq(dim_val: Any, seq_sym: Any) -> bool:
     if seq_sym is None:
         return False
-    if dim_val == seq_sym:
-        return True
+    if isinstance(dim_val, int) and isinstance(seq_sym, int):
+        return dim_val == seq_sym
     if not isinstance(dim_val, int) and not isinstance(seq_sym, int):
         return str(dim_val) == str(seq_sym)
     return False
