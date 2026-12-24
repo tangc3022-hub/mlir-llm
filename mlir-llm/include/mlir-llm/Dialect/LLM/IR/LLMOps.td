@@ -193,7 +193,8 @@ def LLM_AttentionOp : LLM_Op<"attention", [
 
 def LLM_GDNChunkOp : LLM_Op<"gdn_chunk", [
     SingleBlockImplicitTerminator<"YieldOp">,
-    RecursiveMemoryEffects
+    RecursiveMemoryEffects,
+    AttrSizedOperandSegments
 ]> {
   let summary = "Gated Delta Rule chunkwise parallel prefill op";
   let arguments = (ins
@@ -212,7 +213,7 @@ def LLM_GDNChunkOp : LLM_Op<"gdn_chunk", [
 
   let assemblyFormat = [{
     `(` $inputs `)` `,` $state (`,` $batch_offset^)? prop-dict attr-dict
-    `:` `(` type($inputs) `,` type($state) (`,` type($batch_offset)^)? `)`
+    `:` `(` `(` type($inputs) `)` `,` type($state) (`,` type($batch_offset)^)? `)`
     `->` `(` type($output) `,` type($new_state) `)`
     ($body^)?
   }];
@@ -220,7 +221,8 @@ def LLM_GDNChunkOp : LLM_Op<"gdn_chunk", [
 
 def LLM_GDNRecurrentOp : LLM_Op<"gdn_recurrent", [
     SingleBlockImplicitTerminator<"YieldOp">,
-    RecursiveMemoryEffects
+    RecursiveMemoryEffects,
+    AttrSizedOperandSegments
 ]> {
   let summary = "Gated Delta Rule single-step recurrent decode op";
   let arguments = (ins
@@ -238,7 +240,7 @@ def LLM_GDNRecurrentOp : LLM_Op<"gdn_recurrent", [
 
   let assemblyFormat = [{
     `(` $inputs `)` `,` $state (`,` $batch_offset^)? prop-dict attr-dict
-    `:` `(` type($inputs) `,` type($state) (`,` type($batch_offset)^)? `)`
+    `:` `(` `(` type($inputs) `)` `,` type($state) (`,` type($batch_offset)^)? `)`
     `->` `(` type($output) `,` type($new_state) `)`
     ($body^)?
   }];
@@ -246,7 +248,8 @@ def LLM_GDNRecurrentOp : LLM_Op<"gdn_recurrent", [
 
 def LLM_RecurrentScanOp : LLM_Op<"recurrent_scan", [
     SingleBlockImplicitTerminator<"YieldOp">,
-    RecursiveMemoryEffects
+    RecursiveMemoryEffects,
+    AttrSizedOperandSegments
 ]> {
   let summary = "Generic structured recurrent scan rerolled from dynamic Python loops";
   let arguments = (ins
@@ -263,7 +266,7 @@ def LLM_RecurrentScanOp : LLM_Op<"recurrent_scan", [
 
   let assemblyFormat = [{
     `(` $scan_inputs `)` `init` `(` $init_state `)` (`,` $batch_offset^)? prop-dict attr-dict
-    `:` `(` type($scan_inputs) `,` type($init_state) (`,` type($batch_offset)^)? `)`
+    `:` `(` `(` type($scan_inputs) `)` `,` type($init_state) (`,` type($batch_offset)^)? `)`
     `->` `(` type($output) `,` type($final_state) `)`
     ($body^)?
   }];
@@ -271,13 +274,14 @@ def LLM_RecurrentScanOp : LLM_Op<"recurrent_scan", [
 
 def LLM_CausalConv1dOp : LLM_Op<"causal_conv1d", [
     SingleBlockImplicitTerminator<"YieldOp">,
-    RecursiveMemoryEffects
+    RecursiveMemoryEffects,
+    AttrSizedOperandSegments
 ]> {
   let summary = "Streaming causal 1D depthwise convolution with conv_state";
   let arguments = (ins
     AnyType:$input,
-    Optional<AnyType>:$weight,
     LLM_ConvStateType:$conv_state,
+    Optional<AnyType>:$weight,
     Optional<AnyType>:$batch_offset
   );
   let results = (outs
@@ -287,8 +291,8 @@ def LLM_CausalConv1dOp : LLM_Op<"causal_conv1d", [
   let regions = (region MaxSizedRegion<1>:$body);
 
   let assemblyFormat = [{
-    $input (`,` $weight^)? `,` $conv_state (`,` $batch_offset^)? attr-dict
-    `:` `(` type($input) (`,` type($weight)^)? `,` type($conv_state) (`,` type($batch_offset)^)? `)`
+    $input `,` $conv_state (`weight` `=` $weight^ `:` type($weight))? (`,` $batch_offset^)? attr-dict
+    `:` `(` type($input) `,` type($conv_state) (`,` type($batch_offset)^)? `)`
     `->` `(` type($output) `,` type($new_conv_state) `)`
     ($body^)?
   }];

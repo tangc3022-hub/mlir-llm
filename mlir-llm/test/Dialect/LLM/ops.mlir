@@ -44,8 +44,8 @@ llm.model @hybrid_llm_sample <{
       %conv_out, %new_conv = llm.causal_conv1d %n0, %s0_conv, %cu_seqlens
         : (tensor<?x3584xbf16>, !llm.conv_state<kernel_size = 4, channels = 3584, dtype = bf16>, tensor<?xi32>)
        -> (tensor<?x3584xbf16>, !llm.conv_state<kernel_size = 4, channels = 3584, dtype = bf16>)
-      %gdn_out, %new_rec = llm.gdn_chunk %conv_out, %s0_rec, %cu_seqlens
-        : (tensor<?x3584xbf16>, !llm.recurrent_state<mode = gdn, shape = [16, 128, 128], dtype = f32>, tensor<?xi32>)
+      %gdn_out, %new_rec = llm.gdn_chunk (%conv_out), %s0_rec, %cu_seqlens
+        : ((tensor<?x3584xbf16>), !llm.recurrent_state<mode = gdn, shape = [16, 128, 128], dtype = f32>, tensor<?xi32>)
        -> (tensor<?x3584xbf16>, !llm.recurrent_state<mode = gdn, shape = [16, 128, 128], dtype = f32>)
       %w_router = llm.weight_ref "model.layers.0.mlp.gate.weight" : !llm.weight<[64, 3584], bf16>
       %w_gate_up = llm.weight_ref "model.layers.0.mlp.gate_up.weight" : !llm.weight<[64, 2048, 3584], bf16>

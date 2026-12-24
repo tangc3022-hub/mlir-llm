@@ -74,8 +74,12 @@ def _compute_live_nodes(
     """
     absorbed: set[Any] = set()
     anchor_to_region: dict[Any, CrossTokenRegion] = {}
+    alias_to_anchor: dict[Any, Any] = {}
     for reg in regions:
         anchor_to_region[reg.anchor_node] = reg
+        out_buf_alias = reg.attrs.get("output_buf_node")
+        if out_buf_alias is not None and out_buf_alias is not reg.anchor_node:
+            alias_to_anchor[out_buf_alias] = reg.anchor_node
         for n in reg.absorbed_nodes:
             if n is not reg.anchor_node:
                 absorbed.add(n)
@@ -84,9 +88,11 @@ def _compute_live_nodes(
     stack: list[Any] = []
 
     def _mark(arg: Any) -> None:
-        if hasattr(arg, "op") and arg not in live:
-            live.add(arg)
-            stack.append(arg)
+        if hasattr(arg, "op"):
+            target = alias_to_anchor.get(arg, arg)
+            if target not in live:
+                live.add(target)
+                stack.append(target)
 
     if output_node is not None:
         _mark(output_node)
@@ -419,8 +425,11 @@ class FXToLLMDialectConverter:
             "state_table": [c.state_spec.to_dict() for c in analysis.state_contracts],
             "state_contracts": {
                 "joint_recoverability": analysis.joint_recoverability,
+                "infergen_recoverability": analysis.infergen_recoverability,
+                "truncatable": analysis.truncatable,
                 "states": [c.to_dict() for c in analysis.state_contracts],
             },
+            "certifications": analysis.certifications,
         }
         return SynthesizedLLMProgram(
             mlir_ir=mlir_ir,
@@ -602,7 +611,8 @@ class FXToLLMDialectConverter:
             st_id = reg.state_id
             st_in = state_ssa[st_id]
             st_t = state_ty[st_id]
-            out_ty = _val_to_torch_mlir_type(reg.anchor_node.meta.get("val"))
+            out_ref_node = reg.attrs.get("output_buf_node", reg.anchor_node)
+            out_ty = _val_to_torch_mlir_type(out_ref_node.meta.get("val"))
             rid = reg.region_id
 
             if reg.kind == "attention":
@@ -665,8 +675,8 @@ class FXToLLMDialectConverter:
                         node_to_ty[w_n] = w_vty
                     w_ssa, w_ty = node_to_ssa[w_n], node_to_ty[w_n]
                     lines.append(
-                        f"{indent}{out_ssa}, {st_next} = llm.causal_conv1d {x_ssa}, {w_ssa}, {st_in}, %cu_seqlens : "
-                        f"({x_ty}, {w_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                        f"{indent}{out_ssa}, {st_next} = llm.causal_conv1d {x_ssa}, {st_in} weight = {w_ssa} : {w_ty}, %cu_seqlens : "
+                        f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
                     )
                 else:
                     lines.append(
@@ -677,6 +687,9 @@ class FXToLLMDialectConverter:
                 state_updated.add(st_id)
                 node_to_ssa[reg.anchor_node] = out_ssa
                 node_to_ty[reg.anchor_node] = out_ty
+                if "output_buf_node" in reg.attrs:
+                    node_to_ssa[reg.attrs["output_buf_node"]] = out_ssa
+                    node_to_ty[reg.attrs["output_buf_node"]] = out_ty
 
             elif reg.kind == "gdn":
                 q_n = reg.boundary_inputs["query"]
@@ -700,29 +713,232 @@ class FXToLLMDialectConverter:
                 st_next = f"%{rid}_gdn_st"
                 lines.append(
                     f"{indent}{out_ssa}, {st_next} = {op_name} ({', '.join(in_ssas)}), {st_in}, %cu_seqlens{prop_str} : "
-                    f"({', '.join(in_tys)}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                    f"(({', '.join(in_tys)}), {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
                 )
                 state_ssa[st_id] = st_next
                 state_updated.add(st_id)
                 node_to_ssa[reg.anchor_node] = out_ssa
                 node_to_ty[reg.anchor_node] = out_ty
+                if "output_buf_node" in reg.attrs:
+                    node_to_ssa[reg.attrs["output_buf_node"]] = out_ssa
+                    node_to_ty[reg.attrs["output_buf_node"]] = out_ty
 
             elif reg.kind == "recurrent_scan":
-                if "rerolled_loop" in reg.attrs:
+                if "hop_scan_body" in reg.attrs:
+                    body_gm = reg.attrs["hop_scan_body"]
+                    extra_nodes = list(reg.attrs.get("hop_extra_nodes", ()))
+                    num_streams = int(reg.attrs["num_streams"])
+                    scan_dim = int(reg.attrs.get("scan_dim", 1))
+                    stream_nodes = [reg.boundary_inputs[f"stream_{i}"] for i in range(num_streams)]
+
+                    # Ensure any outer weight parameters referenced in `extra_nodes` are loaded
+                    extra_ssas: list[str] = []
+                    extra_tys: list[str] = []
+                    for e_idx, e_n in enumerate(extra_nodes):
+                        if e_n in analysis.param_key_map:
+                            if e_n not in node_to_ssa:
+                                w_key = analysis.param_key_map[e_n]
+                                w_vty = _val_to_torch_mlir_type(e_n.meta.get("val"))
+                                w_lty = vtensor_to_weight_type(w_vty)
+                                wid = weight_counter[0]
+                                weight_counter[0] += 1
+                                w_ref = f"%w_{wid}"
+                                wt_ssa = f"%wt_{wid}"
+                                lines.append(f'{indent}{w_ref} = llm.weight_ref "{w_key}" : {w_lty}')
+                                lines.append(
+                                    f"{indent}{wt_ssa} = builtin.unrealized_conversion_cast {w_ref} : "
+                                    f"{w_lty} to {w_vty}"
+                                )
+                                node_to_ssa[e_n] = wt_ssa
+                                node_to_ty[e_n] = w_vty
+                            extra_ssas.append(node_to_ssa[e_n])
+                            extra_tys.append(node_to_ty[e_n])
+                        else:
+                            b_n = reg.boundary_inputs[f"extra_{e_idx}"]
+                            extra_ssas.append(node_to_ssa[b_n])
+                            extra_tys.append(node_to_ty[b_n])
+
+                    # Import `body_gm.graph` via torch-mlir FxImporter
+                    from torch_mlir import ir as tm_ir
+                    from torch_mlir.dialects import torch as torch_dialect
+                    from torch_mlir.extras.fx_importer import FxImporter
+
+                    sid = slice_counter[0]
+                    slice_counter[0] += 1
+                    with tm_ir.Context() as ctx:
+                        torch_dialect.register_dialect(ctx)
+                        importer = FxImporter(context=ctx)
+                        importer.import_stateless_graph(
+                            body_gm.graph, func_name=f"{stage_name}_hop_scan_{sid}"
+                        )
+                        raw_body_mlir = importer.module.operation.get_asm(
+                            print_generic_op_form=self.generic_op_form
+                        )
+                    body_frag = parse_stateless_torch_mlir(raw_body_mlir, [])
+                    # Placeholders in `body_gm`: [carry_0, row_0..row_{M-1}, extra_0..extra_{E-1}]
+                    carry_arg_ssa = f"%{rid}_carry_in"
+                    carry_arg_ty = body_frag.user_arg_types[0]
+                    row_arg_ssas = [f"%{rid}_row_{i}" for i in range(num_streams)]
+                    row_arg_tys = body_frag.user_arg_types[1 : 1 + num_streams]
+                    block_bindings = [carry_arg_ssa, *row_arg_ssas, *extra_ssas]
+                    body_lines, body_rets = inline_torch_fragment(
+                        body_frag,
+                        ssa_prefix=f"hs{sid}",
+                        param_bindings={},
+                        user_bindings=block_bindings,
+                        indent=indent + "  ",
+                    )
+
+                    scan_ssas = [node_to_ssa[n] for n in stream_nodes]
+                    scan_tys = [node_to_ty[n] for n in stream_nodes]
+                    out_ssa = f"%{rid}_scan"
+                    st_next = f"%{rid}_scan_st"
+                    block_args_decl = ", ".join(
+                        f"{a}: {t}"
+                        for a, t in zip([carry_arg_ssa, *row_arg_ssas], [carry_arg_ty, *row_arg_tys])
+                    )
+                    lines.append(
+                        f"{indent}{out_ssa}, {st_next} = llm.recurrent_scan ({', '.join(scan_ssas)}) "
+                        f"init({st_in}), %cu_seqlens <{{scan_dim = {scan_dim} : i64}}> : "
+                        f"(({', '.join(scan_tys)}), {st_t}, {offset_ty}) -> ({out_ty}, {st_t}) {{"
+                    )
+                    lines.append(f"{indent}^bb0({block_args_decl}):")
+                    lines.extend(body_lines)
+                    yield_tys = ", ".join(body_frag.result_types[:2])
+                    lines.append(
+                        f"{indent}  llm.yield {body_rets[0]}, {body_rets[1]} : {yield_tys}"
+                    )
+                    lines.append(f"{indent}}}")
+                elif "rerolled_loop" in reg.attrs:
                     # Generic rerolled scan loop -> `llm.recurrent_scan` with nested step body
                     sl = reg.attrs["rerolled_loop"]
-                    scan_keys = sorted(reg.boundary_inputs.keys())
-                    scan_nodes = [reg.boundary_inputs[k] for k in scan_keys]
+                    scan_nodes = [src for (src, _sdim) in sl.scanned_inputs]
                     scan_ssas = [node_to_ssa[n] for n in scan_nodes]
                     scan_tys = [node_to_ty[n] for n in scan_nodes]
                     scan_dim = int(reg.attrs.get("scan_dim", sl.scan_dim))
                     out_ssa = f"%{rid}_scan"
                     st_next = f"%{rid}_scan_st"
-                    lines.append(
-                        f"{indent}{out_ssa}, {st_next} = llm.recurrent_scan ({', '.join(scan_ssas)}) "
-                        f"init({st_in}), %cu_seqlens <{{scan_dim = {scan_dim} : i64}}> : "
-                        f"({', '.join(scan_tys)}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
-                    )
+
+                    sel_set = set(sl.steady_iter_select_nodes)
+                    cp_set = set(sl.copy_nodes)
+                    cand_core = [
+                        n for n in sl.steady_iter_nodes if n not in sel_set and n not in cp_set
+                    ]
+                    cand_set = set(cand_core)
+                    live_core: set[Any] = set()
+                    core_stack = [
+                        x
+                        for x in (sl.steady_iter_carry_out, sl.steady_iter_out_val)
+                        if x is not None and x in cand_set
+                    ]
+                    while core_stack:
+                        cn = core_stack.pop()
+                        if cn in live_core:
+                            continue
+                        live_core.add(cn)
+                        for a in cn.args:
+                            _walk_fx_arg(
+                                a,
+                                lambda x: core_stack.append(x)
+                                if (x in cand_set and x not in live_core)
+                                else None,
+                            )
+                        for v in cn.kwargs.values():
+                            _walk_fx_arg(
+                                v,
+                                lambda x: core_stack.append(x)
+                                if (x in cand_set and x not in live_core)
+                                else None,
+                            )
+                    core_nodes = [n for n in cand_core if n in live_core]
+                    if (
+                        core_nodes
+                        and sl.steady_iter_carry_in is not None
+                        and sl.steady_iter_carry_out is not None
+                        and sl.steady_iter_out_val is not None
+                    ):
+                        sid = slice_counter[0]
+                        slice_counter[0] += 1
+                        body_frag, ext_params, ext_users = _import_fx_slice(
+                            core_nodes,
+                            live_outputs=[sl.steady_iter_carry_out, sl.steady_iter_out_val],
+                            param_key_map=analysis.param_key_map,
+                            generic_op_form=self.generic_op_form,
+                            func_name=f"{stage_name}_reroll_scan_{sid}",
+                        )
+                        param_bindings: dict[str, str] = {}
+                        for p_node, pvty in zip(ext_params, body_frag.param_types):
+                            w_key = analysis.param_key_map[p_node]
+                            w_lty = vtensor_to_weight_type(pvty)
+                            wid = weight_counter[0]
+                            weight_counter[0] += 1
+                            w_ssa = f"%w_{wid}"
+                            wt_ssa = f"%wt_{wid}"
+                            lines.append(f'{indent}{w_ssa} = llm.weight_ref "{w_key}" : {w_lty}')
+                            lines.append(
+                                f"{indent}{wt_ssa} = builtin.unrealized_conversion_cast {w_ssa} : "
+                                f"{w_lty} to {pvty}"
+                            )
+                            param_bindings[w_key] = wt_ssa
+
+                        carry_arg_ssa = f"%{rid}_carry_in"
+                        carry_arg_ty = _val_to_torch_mlir_type(
+                            sl.steady_iter_carry_in.meta.get("val")
+                        )
+                        row_arg_ssas = [f"%{rid}_row_{i}" for i in range(len(scan_nodes))]
+                        row_arg_tys: list[str] = []
+                        src_to_idx = {src: idx for idx, src in enumerate(scan_nodes)}
+                        for idx, src in enumerate(scan_nodes):
+                            matched_sel = next(
+                                (sn for sn in sl.steady_iter_select_nodes if sn.args[0] is src),
+                                None,
+                            )
+                            row_arg_tys.append(
+                                _val_to_torch_mlir_type(
+                                    matched_sel.meta.get("val") if matched_sel is not None else None
+                                )
+                            )
+
+                        user_bindings: list[str] = []
+                        for u in ext_users:
+                            if u is sl.steady_iter_carry_in:
+                                user_bindings.append(carry_arg_ssa)
+                            elif u in sel_set and u.args[0] in src_to_idx:
+                                user_bindings.append(row_arg_ssas[src_to_idx[u.args[0]]])
+                            else:
+                                user_bindings.append(node_to_ssa[u])
+
+                        body_lines, body_rets = inline_torch_fragment(
+                            body_frag,
+                            ssa_prefix=f"rs{sid}",
+                            param_bindings=param_bindings,
+                            user_bindings=user_bindings,
+                            indent=indent + "  ",
+                        )
+                        block_args_decl = ", ".join(
+                            f"{a}: {t}"
+                            for a, t in zip(
+                                [carry_arg_ssa, *row_arg_ssas], [carry_arg_ty, *row_arg_tys]
+                            )
+                        )
+                        lines.append(
+                            f"{indent}{out_ssa}, {st_next} = llm.recurrent_scan ({', '.join(scan_ssas)}) "
+                            f"init({st_in}), %cu_seqlens <{{scan_dim = {scan_dim} : i64}}> : "
+                            f"(({', '.join(scan_tys)}), {st_t}, {offset_ty}) -> ({out_ty}, {st_t}) {{"
+                        )
+                        lines.append(f"{indent}^bb0({block_args_decl}):")
+                        lines.extend(body_lines)
+                        yield_tys = ", ".join(body_frag.result_types[:2])
+                        lines.append(
+                            f"{indent}  llm.yield {body_rets[0]}, {body_rets[1]} : {yield_tys}"
+                        )
+                        lines.append(f"{indent}}}")
+                    else:
+                        lines.append(
+                            f"{indent}{out_ssa}, {st_next} = llm.recurrent_scan ({', '.join(scan_ssas)}) "
+                            f"init({st_in}), %cu_seqlens <{{scan_dim = {scan_dim} : i64}}> : "
+                            f"(({', '.join(scan_tys)}), {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                        )
                 else:
                     x_n = reg.boundary_inputs["input"]
                     x_ssa, x_ty = node_to_ssa[x_n], node_to_ty[x_n]
@@ -731,12 +947,15 @@ class FXToLLMDialectConverter:
                     st_next = f"%{rid}_rec_st"
                     lines.append(
                         f"{indent}{out_ssa}, {st_next} = {op_name} ({x_ssa}), {st_in}, %cu_seqlens : "
-                        f"({x_ty}, {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
+                        f"(({x_ty}), {st_t}, {offset_ty}) -> ({out_ty}, {st_t})"
                     )
                 state_ssa[st_id] = st_next
                 state_updated.add(st_id)
                 node_to_ssa[reg.anchor_node] = out_ssa
                 node_to_ty[reg.anchor_node] = out_ty
+                if "output_buf_node" in reg.attrs:
+                    node_to_ssa[reg.attrs["output_buf_node"]] = out_ssa
+                    node_to_ty[reg.attrs["output_buf_node"]] = out_ty
 
         def _emit_node_sequence(
             seq_nodes: list[Any],

@@ -1,6 +1,7 @@
 # Reference repositories
 transformers/
 mlir-tensorrt/
+InferGen/
 
 # Build & CMake artifacts
 build/

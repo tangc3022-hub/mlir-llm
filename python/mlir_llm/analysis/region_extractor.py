@@ -46,14 +46,53 @@ class StateContract:
     recoverability: str  # "any_prefix" | "snapshot_only" | "block_boundary"
     consumers: list[str] = field(default_factory=list)
 
+    @property
+    def is_truncatable(self) -> bool:
+        return self.recoverability == "any_prefix"
+
+    @property
+    def infergen_recoverability(self) -> str:
+        if self.recoverability == "any_prefix":
+            return "truncatable"
+        if self.recoverability == "block_boundary":
+            return "block_truncatable"
+        return "length_bound"
+
+    @property
+    def representation(self) -> str:
+        if self.state_spec.kind == "kv_cache":
+            return "kv_ring_window" if self.retention_window is not None else "kv_prefix"
+        if self.state_spec.kind == "conv_state":
+            return "conv_ring_window"
+        return "recurrent"
+
+    @property
+    def eviction_policy(self) -> str:
+        if self.state_spec.kind == "kv_cache":
+            return "sliding_window_ring" if self.retention_window is not None else "none"
+        if self.state_spec.kind == "conv_state":
+            return "conv_shift_ring"
+        return "in_place_overwrite"
+
     def to_dict(self) -> dict[str, Any]:
         d = self.state_spec.to_dict()
         d["state_id"] = self.state_id
         d["producer_key"] = self.producer_key
+        d["representation"] = self.representation
+        d["retention"] = (
+            "prefix"
+            if self.retention_window is None
+            else ("window" if self.state_spec.kind in ("kv_cache", "conv_state") else "fixed")
+        )
         d["retention_window"] = (
             "full_prefix" if self.retention_window is None else self.retention_window
         )
         d["recoverability"] = self.recoverability
+        d["infergen_recoverability"] = self.infergen_recoverability
+        d["truncatable"] = self.is_truncatable
+        d["truncate"] = "slice_prefix" if self.is_truncatable else "reject"
+        d["eviction_policy"] = self.eviction_policy
+        d["token_axis"] = 3 if self.state_spec.kind == "kv_cache" else None
         d["consumers"] = list(self.consumers)
         return d
 
@@ -70,6 +109,9 @@ class GraphAnalysisResult:
     param_key_map: dict[Any, str]
     user_input_nodes: list[Any]
     output_node: Any
+    infergen_recoverability: str = "truncatable"
+    truncatable: bool = True
+    certifications: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _trace_past_repeat_kv(node: Any) -> tuple[Any, list[Any]]:
@@ -169,6 +211,14 @@ def analyze_exported_program(
     ]
 
     param_key_map: dict[Any, str] = {}
+    constant_lookup: dict[Any, Any] = {}
+    state_dict = getattr(exported_program, "state_dict", {}) or {}
+    ep_constants = getattr(exported_program, "constants", {}) or {}
+    const_targets = {
+        spec.arg.name: spec.target
+        for spec in exported_program.graph_signature.input_specs
+        if spec.kind not in (InputKind.USER_INPUT,)
+    }
     user_input_nodes: list[Any] = []
     output_node = None
     seen_layers: set[int] = set()
@@ -178,6 +228,12 @@ def analyze_exported_program(
         if lidx is not None:
             seen_layers.add(lidx)
         if node.op == "placeholder":
+            if node.name in const_targets:
+                orig_target = const_targets[node.name]
+                if orig_target in state_dict:
+                    constant_lookup[node] = state_dict[orig_target]
+                elif orig_target in ep_constants:
+                    constant_lookup[node] = ep_constants[orig_target]
             if node.name in target_by_name:
                 raw_key = target_by_name[node.name]
                 if strip_param_prefix and raw_key.startswith(strip_param_prefix):
@@ -190,8 +246,14 @@ def analyze_exported_program(
         elif node.op == "output":
             output_node = node
 
+    from ..passes.certification import (
+        certify_attention_region,
+        certify_causal_conv1d_region,
+    )
+
     regions: list[CrossTokenRegion] = []
     contracts_by_producer: dict[str, StateContract] = {}
+    certifications: list[dict[str, Any]] = []
     region_counter = 0
 
     # Pass 1: Detect Attention & Causal Conv1d contractions first
@@ -289,26 +351,29 @@ def analyze_exported_program(
                 )
 
             scale = node.kwargs.get("scale")
-            regions.append(
-                CrossTokenRegion(
-                    region_id=region_id,
-                    kind="attention",
-                    anchor_node=node,
-                    absorbed_nodes=tuple(k_abs + v_abs + [node]),
-                    boundary_inputs={"query": q_node, "key": k_prod, "value": v_prod},
-                    state_id=state_id,
-                    layer_index=ninfo.layer_index,
-                    attrs={
-                        "mode": attn_mode,
-                        "causal": True,
-                        "scale": float(scale) if scale is not None else None,
-                        "window_size": window_size,
-                        "q_heads": q_heads,
-                        "kv_heads": kv_heads,
-                        "head_dim": head_dim,
-                    },
-                )
+            attn_reg = CrossTokenRegion(
+                region_id=region_id,
+                kind="attention",
+                anchor_node=node,
+                absorbed_nodes=tuple(k_abs + v_abs + [node]),
+                boundary_inputs={"query": q_node, "key": k_prod, "value": v_prod},
+                state_id=state_id,
+                layer_index=ninfo.layer_index,
+                attrs={
+                    "mode": attn_mode,
+                    "causal": True,
+                    "scale": float(scale) if scale is not None else None,
+                    "window_size": window_size,
+                    "q_heads": q_heads,
+                    "kv_heads": kv_heads,
+                    "head_dim": head_dim,
+                },
             )
+            attn_cert = certify_attention_region(attn_reg).to_dict()
+            attn_cert["region_id"] = region_id
+            attn_reg.attrs["certification"] = attn_cert
+            certifications.append(attn_cert)
+            regions.append(attn_reg)
             continue
 
         # 2. Causal Conv1d contraction (`aten.conv1d`)
@@ -343,8 +408,30 @@ def analyze_exported_program(
             x_dtype = node_info[x_prod].dtype or "bf16"
             producer_key = f"conv:{x_prod.name}:k{kernel_size}"
             region_id = f"region_{region_counter}"
-            region_counter += 1
+            boundary = {"input": x_prod, "weight": w_node}
+            if b_node is not None and hasattr(b_node, "op"):
+                boundary["bias"] = b_node
+            cand_conv_reg = CrossTokenRegion(
+                region_id=region_id,
+                kind="causal_conv1d",
+                anchor_node=anchor,
+                absorbed_nodes=tuple(pad_abs + [node] + extra_abs),
+                boundary_inputs=boundary,
+                state_id="",
+                layer_index=ninfo.layer_index,
+                attrs={"kernel_size": kernel_size, "channels": channels},
+            )
+            conv_verdict = certify_causal_conv1d_region(
+                graph, cand_conv_reg, constant_lookup=constant_lookup
+            )
+            conv_cert = conv_verdict.to_dict()
+            conv_cert["region_id"] = region_id
+            certifications.append(conv_cert)
+            if not conv_verdict.passed:
+                # Fail-closed: preserve raw ATen pad + conv1d ops in graph
+                continue
 
+            region_counter += 1
             state_id = f"conv_state_{len(contracts_by_producer)}"
             spec = StateSpec(
                 layer_index=layer_idx,
@@ -361,9 +448,6 @@ def analyze_exported_program(
                 recoverability="snapshot_only",
                 consumers=[region_id],
             )
-            boundary = {"input": x_prod, "weight": w_node}
-            if b_node is not None and hasattr(b_node, "op"):
-                boundary["bias"] = b_node
             regions.append(
                 CrossTokenRegion(
                     region_id=region_id,
@@ -373,7 +457,11 @@ def analyze_exported_program(
                     boundary_inputs=boundary,
                     state_id=state_id,
                     layer_index=ninfo.layer_index,
-                    attrs={"kernel_size": kernel_size, "channels": channels},
+                    attrs={
+                        "kernel_size": kernel_size,
+                        "channels": channels,
+                        "certification": conv_cert,
+                    },
                 )
             )
             continue
@@ -384,7 +472,12 @@ def analyze_exported_program(
     from ..passes.pattern_lifting import lift_rerolled_loops
 
     reroll_result = detect_unrolled_loops(graph)
-    lifted_loops = lift_rerolled_loops(reroll_result)
+    lifted_loops = lift_rerolled_loops(
+        reroll_result,
+        graph=graph,
+        constant_lookup=constant_lookup,
+        certify=True,
+    )
     reroll_absorbed_all: set[Any] = set()
     for ll in lifted_loops:
         ninfo = node_info.get(ll.anchor_node)
@@ -395,6 +488,15 @@ def analyze_exported_program(
         )
         region_id = f"region_{region_counter}"
         region_counter += 1
+        if "certification" in ll.attrs:
+            c_rec = dict(ll.attrs["certification"])
+            c_rec["region_id"] = region_id
+            certifications.append(c_rec)
+        elif "certification_fallback" in ll.attrs:
+            c_rec = dict(ll.attrs["certification_fallback"])
+            c_rec["region_id"] = region_id
+            c_rec["fallback_to"] = "llm.recurrent_scan"
+            certifications.append(c_rec)
         state_id = f"rec_state_{len(contracts_by_producer)}"
         producer_key = f"{ll.kind}:{ll.anchor_node.name}"
         spec = StateSpec(
@@ -429,6 +531,123 @@ def analyze_exported_program(
             )
         )
         reroll_absorbed_all.update(ll.absorbed_nodes)
+
+    # Pass 1c: Symbolic `higher_order.scan` loops lifted by `lift_ast_recurrence_loops`
+    import operator
+
+    for node in graph.nodes:
+        if node.op != "call_function" or (
+            str(node.target) != "scan" and "higher_order.scan" not in str(node.target)
+        ):
+            continue
+        if len(node.args) < 3:
+            continue
+        body_attr, init_list, xs_list = node.args[0], list(node.args[1]), list(node.args[2])
+        extra_list = list(node.args[3]) if len(node.args) > 3 else []
+        if not init_list or not xs_list or getattr(body_attr, "op", None) != "get_attr":
+            continue
+        owning_gm = getattr(exported_program, "graph_module", graph.owning_module)
+        body_gm = getattr(owning_gm, body_attr.target, None)
+        if body_gm is None or len(init_list) != 1:
+            continue
+
+        init_val = init_list[0].meta.get("val")
+        if init_val is None or not hasattr(init_val, "shape"):
+            continue
+        carry_shape = tuple(int(d) for d in init_val.shape[1:]) or (1,)
+        carry_dtype = mlir_dtype_from_str(init_val.dtype)
+
+        # Unwrap leading `movedim(src, scan_dim, 0)` on each scanned stream
+        scan_dim = time_axis
+        hop_absorbed: list[Any] = [body_attr, node]
+        stream_sources: list[Any] = []
+        for x_n in xs_list:
+            if (
+                getattr(x_n, "op", None) == "call_function"
+                and "aten.movedim" in str(x_n.target)
+                and len(x_n.args) >= 3
+                and x_n.args[2] == 0
+            ):
+                scan_dim = int(x_n.args[1])
+                hop_absorbed.append(x_n)
+                stream_sources.append(x_n.args[0])
+            else:
+                scan_dim = 0
+                stream_sources.append(x_n)
+
+        # Locate stacked output `getitem(scan, 1)` and optional `movedim(getitem_1, 0, out_dim)`
+        out_getitem = None
+        for u in node.users:
+            if u.target is operator.getitem and len(u.args) == 2:
+                hop_absorbed.append(u)
+                if u.args[1] == len(init_list):
+                    out_getitem = u
+        if out_getitem is None:
+            continue
+
+        anchor = out_getitem
+        if len(out_getitem.users) == 1:
+            only_u = next(iter(out_getitem.users))
+            if (
+                only_u.op == "call_function"
+                and "aten.movedim" in str(only_u.target)
+                and len(only_u.args) >= 3
+                and only_u.args[1] == 0
+            ):
+                anchor = only_u
+                hop_absorbed.append(only_u)
+
+        ninfo = node_info.get(anchor) or node_info.get(node)
+        layer_idx = (
+            ninfo.layer_index
+            if (ninfo is not None and ninfo.layer_index is not None)
+            else len(regions)
+        )
+        region_id = f"region_{region_counter}"
+        region_counter += 1
+        state_id = f"rec_state_{len(contracts_by_producer)}"
+        producer_key = f"hop_scan:{anchor.name}"
+        spec = StateSpec(
+            layer_index=layer_idx,
+            kind="recurrent_state",
+            mode="linear_attn",
+            shape=carry_shape,
+            dtype=carry_dtype,
+        )
+        contracts_by_producer[producer_key] = StateContract(
+            state_id=state_id,
+            producer_key=producer_key,
+            state_spec=spec,
+            retention_window=1,
+            recoverability="snapshot_only",
+            consumers=[region_id],
+        )
+        boundary: dict[str, Any] = {
+            f"stream_{i}": s_n for i, s_n in enumerate(stream_sources)
+        }
+        for e_i, e_n in enumerate(extra_list):
+            if hasattr(e_n, "op") and e_n not in param_key_map:
+                boundary[f"extra_{e_i}"] = e_n
+
+        regions.append(
+            CrossTokenRegion(
+                region_id=region_id,
+                kind="recurrent_scan",
+                anchor_node=anchor,
+                absorbed_nodes=tuple(hop_absorbed),
+                boundary_inputs=boundary,
+                state_id=state_id,
+                layer_index=ninfo.layer_index if ninfo is not None else None,
+                attrs={
+                    "hop_scan_body": body_gm,
+                    "hop_extra_nodes": tuple(extra_list),
+                    "num_streams": len(stream_sources),
+                    "scan_dim": scan_dim,
+                    "carry_shape": carry_shape,
+                },
+            )
+        )
+        reroll_absorbed_all.update(hop_absorbed)
 
     # Compute nodes reachable from output after replacing Attention/Conv1d/Lifted-Loop boundaries
     # so mask-only helpers (e.g. packed-sequence document-ID cumsum) or intra-chunk cumsums
@@ -510,11 +729,9 @@ def analyze_exported_program(
             )
 
     state_contracts = list(contracts_by_producer.values())
-    joint_recoverability = (
-        "any_prefix"
-        if all(c.recoverability == "any_prefix" for c in state_contracts)
-        else "snapshot_only"
-    )
+    all_truncatable = all(c.is_truncatable for c in state_contracts)
+    joint_recoverability = "any_prefix" if all_truncatable else "snapshot_only"
+    infergen_rec = "truncatable" if all_truncatable else "length_bound"
 
     return GraphAnalysisResult(
         node_info=node_info,
@@ -525,4 +742,7 @@ def analyze_exported_program(
         param_key_map=param_key_map,
         user_input_nodes=user_input_nodes,
         output_node=output_node,
+        infergen_recoverability=infergen_rec,
+        truncatable=all_truncatable,
+        certifications=certifications,
     )

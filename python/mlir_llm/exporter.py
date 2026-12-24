@@ -10,6 +10,11 @@ from typing import Any
 
 from .analysis.loop_reroll import generalize_static_fx_graph
 from .config import LLMExportConfig, LayerSpec, StageRole
+from .frontend.capture import (
+    functionalize_local_mutations,
+    lift_ast_recurrence_loops,
+    size_oblivious_export_context,
+)
 from .frontend.torch_mlir_bridge import TorchMLIRImportOptions, TorchMLIRImporter
 from .frontend.transformers_bridge import (
     build_weights_index,
@@ -170,14 +175,17 @@ def _export_with_reroll_fallback(
     """
     import torch
 
+    lifted_wrapper, _ = lift_ast_recurrence_loops(wrapper)
     if not prefer_static_reroll:
         try:
-            ep = torch.export.export(
-                wrapper,
-                args,
-                dynamic_shapes=dynamic_shapes,
-                strict=False,
-            )
+            with size_oblivious_export_context():
+                ep = torch.export.export(
+                    lifted_wrapper,
+                    args,
+                    dynamic_shapes=dynamic_shapes,
+                    strict=False,
+                )
+            functionalize_local_mutations(ep)
             return ep, False
         except Exception:
             pass
@@ -207,7 +215,9 @@ def _export_with_reroll_fallback(
         else:
             resized_args.append(arg)
 
-    ep_static = torch.export.export(wrapper, tuple(resized_args), strict=False)
+    with size_oblivious_export_context():
+        ep_static = torch.export.export(wrapper, tuple(resized_args), strict=False)
+    functionalize_local_mutations(ep_static)
     ep_gen = generalize_static_fx_graph(
         ep_static,
         trace_seq_len=fallback_seq_len,
@@ -568,11 +578,13 @@ class LLMExporter:
         """Exports any cache-free PyTorch `nn.Module` via InferGen-style FX analysis + Torch-MLIR."""
         import torch
 
-        ep = torch.export.export(
-            module,
+        lifted_mod, _ = lift_ast_recurrence_loops(module)
+        max_ctx = max(p.max_context_len for p in self.config.profiles)
+        ep, _ = _export_with_reroll_fallback(
+            lifted_mod,
             example_args,
             dynamic_shapes=dynamic_shapes,
-            strict=False,
+            max_ctx=max_ctx,
         )
         converter = FXToLLMDialectConverter(self.config)
         synthesized = converter.convert(
@@ -785,8 +797,11 @@ class LLMExporter:
             "state_table": [c.state_spec.to_dict() for c in lm_analysis.state_contracts],
             "state_contracts": {
                 "joint_recoverability": lm_analysis.joint_recoverability,
+                "infergen_recoverability": lm_analysis.infergen_recoverability,
+                "truncatable": lm_analysis.truncatable,
                 "states": [c.to_dict() for c in lm_analysis.state_contracts],
             },
+            "certifications": lm_analysis.certifications,
         }
         manifest_json = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
         return LLMExportResult(

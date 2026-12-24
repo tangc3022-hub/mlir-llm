@@ -165,6 +165,7 @@ def _try_lift_gdn_chunk_loop(
     chunk_decay_node = None
     intra_attn_node = None
     cd_nodes: list[Any] = []
+    non_scalar_srcs: list[Any] = []
     for src, _sdim in sl.scanned_inputs:
         val = src.meta.get("val")
         if not hasattr(val, "shape") or len(val.shape) != 5:
@@ -172,7 +173,25 @@ def _try_lift_gdn_chunk_loop(
         d3, d4 = val.shape[3], val.shape[4]
         if d3 == 1 and d4 == 1:
             chunk_decay_node = src
-        elif isinstance(d3, int) and isinstance(d4, int) and d3 == d4 and d3 >= 4:
+        else:
+            non_scalar_srcs.append(src)
+
+    for src in non_scalar_srcs:
+        val = src.meta["val"]
+        d3, d4 = val.shape[3], val.shape[4]
+        is_cc = isinstance(d3, int) and isinstance(d4, int) and d3 == d4 and d3 >= 4
+        # Disambiguate `intra_chunk_attn = (q @ k^T) * pairwise_decay` even when `C == D`:
+        # it is `aten.mul` with one `aten.matmul` input and no `aten.unsqueeze` input.
+        is_intra_mul = (
+            is_cc
+            and "aten.mul" in str(src.target)
+            and len(src.args) >= 2
+            and any(hasattr(a, "target") and "aten.matmul" in str(a.target) for a in src.args[:2])
+            and not any(
+                hasattr(a, "target") and "aten.unsqueeze" in str(a.target) for a in src.args[:2]
+            )
+        )
+        if is_intra_mul and intra_attn_node is None:
             intra_attn_node = src
         else:
             cd_nodes.append(src)
@@ -289,35 +308,65 @@ def _try_lift_gdn_chunk_loop(
     )
 
 
-def lift_rerolled_loops(reroll: LoopRerollResult) -> list[LiftedLoopRegion]:
-    """Lifts verified rerolled loops into high-level `llm` regions (GDN or generic scan)."""
+def lift_rerolled_loops(
+    reroll: LoopRerollResult,
+    *,
+    graph: Any = None,
+    constant_lookup: dict[Any, Any] | None = None,
+    certify: bool = True,
+) -> list[LiftedLoopRegion]:
+    """Lifts verified rerolled loops into high-level `llm` regions (GDN or generic scan).
+
+    When `certify=True` and `graph` is provided, runs compile-time numerical
+    certification against the captured FX subgraph and fails closed to generic
+    `llm.recurrent_scan` on any semantic mismatch.
+    """
+    from .certification import certify_gdn_lifted_region
+
     tri_by_eye_add: dict[Any, RerolledTriangularLoop] = {
         tl.eye_add_node: tl for tl in reroll.triangular_loops if tl.eye_add_node is not None
     }
 
     lifted: list[LiftedLoopRegion] = []
     for sl in reroll.scan_loops:
+        fallback_verdict: dict[str, Any] | None = None
         gdn = _try_lift_gdn_chunk_loop(sl, tri_by_eye_add)
         if gdn is not None:
-            lifted.append(gdn)
-            continue
+            if certify and graph is not None:
+                verdict = certify_gdn_lifted_region(
+                    graph, gdn, constant_lookup=constant_lookup
+                )
+                if verdict.passed:
+                    gdn.attrs["certification"] = verdict.to_dict()
+                    lifted.append(gdn)
+                    continue
+                fallback_verdict = verdict.to_dict()
+            else:
+                lifted.append(gdn)
+                continue
 
-        # Generic fallback: expose every scanned input + output_buf as `llm.recurrent_scan`
+        # Generic fail-closed fallback: anchor at final `copy_` so all pre-loop scanned
+        # inputs are already defined in topological order, aliasing `output_buf` to the scan result.
         boundary = {f"scan_in_{i}": src for i, (src, _) in enumerate(sl.scanned_inputs)}
+        scan_anchor = sl.copy_nodes[-1] if sl.copy_nodes else sl.output_buf
+        scan_attrs: dict[str, Any] = {
+            "scan_dim": sl.scan_dim,
+            "num_iters_traced": sl.num_iters,
+            "output_buf_node": sl.output_buf,
+        }
+        if fallback_verdict is not None:
+            scan_attrs["certification_fallback"] = fallback_verdict
         lifted.append(
             LiftedLoopRegion(
                 kind="recurrent_scan",
-                anchor_node=sl.output_buf,
+                anchor_node=scan_anchor,
                 boundary_inputs=boundary,
                 absorbed_nodes=sl.absorbed_nodes,
                 carry_shape=sl.carry_shape,
                 carry_dtype=sl.carry_dtype,
                 state_mode="linear_attn",
                 scan_loop=sl,
-                attrs={
-                    "scan_dim": sl.scan_dim,
-                    "num_iters_traced": sl.num_iters,
-                },
+                attrs=scan_attrs,
             )
         )
     return lifted

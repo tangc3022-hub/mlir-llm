@@ -274,8 +274,54 @@ class IREELLMRuntime:
     def is_multimodal(self) -> bool:
         return bool(self._modality_encoders)
 
+    @property
+    def state_contracts(self) -> dict[str, Any]:
+        """Returns the model's `state_contracts` dictionary (auto-synthesized if legacy)."""
+        raw = self.manifest.get("state_contracts")
+        if isinstance(raw, dict) and "states" in raw:
+            return raw
+        states_out: list[dict[str, Any]] = []
+        all_trunc = True
+        for idx, entry in enumerate(self.manifest.get("state_table", [])):
+            kind = entry["kind"]
+            windowed = kind == "kv_cache" and (
+                entry.get("mode") == "sliding_window" or entry.get("window_size") is not None
+            )
+            trunc = kind == "kv_cache" and not windowed
+            all_trunc = all_trunc and trunc
+            states_out.append(
+                {
+                    **entry,
+                    "state_id": f"state_{idx}",
+                    "representation": (
+                        "kv_prefix"
+                        if trunc
+                        else ("kv_ring_window" if windowed else ("conv_ring_window" if kind == "conv_state" else "recurrent"))
+                    ),
+                    "recoverability": "any_prefix" if trunc else "snapshot_only",
+                    "infergen_recoverability": "truncatable" if trunc else "length_bound",
+                    "truncatable": trunc,
+                    "truncate": "slice_prefix" if trunc else "reject",
+                    "eviction_policy": (
+                        "none"
+                        if trunc
+                        else ("sliding_window_ring" if windowed else ("conv_shift_ring" if kind == "conv_state" else "in_place_overwrite"))
+                    ),
+                }
+            )
+        return {
+            "joint_recoverability": "any_prefix" if all_trunc else "snapshot_only",
+            "infergen_recoverability": "truncatable" if all_trunc else "length_bound",
+            "truncatable": all_trunc,
+            "states": states_out,
+        }
+
+    @property
+    def is_truncatable(self) -> bool:
+        return bool(self.state_contracts.get("truncatable", False))
+
     def reset(self) -> None:
-        """Resets sequence cursor and allocates clean device-resident KV state buffers."""
+        """Resets sequence cursor and allocates clean device-resident state buffers."""
         import iree.runtime as ireert
 
         self.cur_pos = 0
@@ -288,9 +334,10 @@ class IREELLMRuntime:
             if kind == "kv_cache":
                 heads = int(entry["heads"])
                 head_dim = int(entry["head_dim"])
-                zeros = np.zeros(
-                    (2, 1, heads, self.max_cache_len, head_dim), dtype=np_dt
-                )
+                win = entry.get("window_size")
+                is_ring = entry.get("mode") == "sliding_window" and win is not None
+                cap = min(self.max_cache_len, int(win)) if is_ring else self.max_cache_len
+                zeros = np.zeros((2, 1, heads, cap, head_dim), dtype=np_dt)
             elif kind == "conv_state":
                 channels = int(entry["channels"])
                 kernel_size = int(entry["kernel_size"])
@@ -303,6 +350,99 @@ class IREELLMRuntime:
                     f"Tier 1 IREE runtime does not support state kind {kind!r}"
                 )
             self._states.append(ireert.asdevicearray(dev, zeros))
+
+    def snapshot(self) -> dict[str, Any]:
+        """Captures an immutable host-backed state checkpoint for COW prefix branching."""
+        return {
+            "cur_pos": int(self.cur_pos),
+            "rope_pos": int(self._rope_pos),
+            "buffers": [np.asarray(s.to_host()).copy() for s in self._states],
+        }
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        """Restores a previously captured `snapshot()` across all heterogeneous states."""
+        import iree.runtime as ireert
+
+        bufs = snapshot["buffers"]
+        if len(bufs) != len(self._states):
+            raise ValueError(
+                f"Snapshot buffer count ({len(bufs)}) does not match model states ({len(self._states)})."
+            )
+        dev = self._config.device
+        self._states = [ireert.asdevicearray(dev, b.copy()) for b in bufs]
+        self.cur_pos = int(snapshot["cur_pos"])
+        self._rope_pos = int(snapshot["rope_pos"])
+
+    def truncate(self, target_pos: int) -> None:
+        """Rolls back sequence cursor in O(1) if `truncatable`, else rejects fail-closed."""
+        if target_pos < 0 or target_pos > self.cur_pos:
+            raise ValueError(
+                f"Invalid truncate target_pos={target_pos} for current cur_pos={self.cur_pos}."
+            )
+        if target_pos == self.cur_pos:
+            return
+        contracts = self.state_contracts
+        non_trunc = [
+            f"{s.get('state_id', idx)}({s.get('kind')}:{s.get('eviction_policy', 'length_bound')})"
+            for idx, s in enumerate(contracts.get("states", []))
+            if not s.get("truncatable", s.get("recoverability") == "any_prefix")
+        ]
+        if non_trunc:
+            raise ValueError(
+                "Backward prefix truncation rejected: model contains length_bound states "
+                f"that overwrite or evict history [{', '.join(non_trunc)}]; use snapshot()/restore()."
+            )
+        delta = self.cur_pos - target_pos
+        self.cur_pos = int(target_pos)
+        self._rope_pos = max(0, self._rope_pos - delta)
+
+    def retention_report(self) -> dict[str, Any]:
+        """Computes InferGen-style per-state resident byte accounting at `cur_pos`."""
+        contracts = self.state_contracts
+        items: list[dict[str, Any]] = []
+        kv_bytes = 0
+        rec_bytes = 0
+        all_bounded = True
+        for idx, (st_arr, c_meta) in enumerate(
+            zip(self._states, contracts.get("states", []))
+        ):
+            host_view = np.asarray(st_arr.to_host())
+            elem_sz = int(host_view.dtype.itemsize)
+            kind = c_meta.get("kind")
+            trunc = bool(c_meta.get("truncatable", c_meta.get("recoverability") == "any_prefix"))
+            if kind == "kv_cache":
+                cap = int(host_view.shape[3])
+                active_rows = min(self.cur_pos, cap)
+                logical_bytes = int(2 * host_view.shape[2] * active_rows * host_view.shape[4] * elem_sz)
+                bounded = not trunc
+                kv_bytes += logical_bytes
+            else:
+                logical_bytes = int(host_view.nbytes)
+                bounded = True
+                rec_bytes += logical_bytes
+            all_bounded = all_bounded and bounded
+            items.append(
+                {
+                    "state_id": c_meta.get("state_id", f"state_{idx}"),
+                    "kind": kind,
+                    "representation": c_meta.get("representation"),
+                    "truncatable": trunc,
+                    "eviction_policy": c_meta.get("eviction_policy"),
+                    "allocated_bytes": int(host_view.nbytes),
+                    "active_retained_bytes": logical_bytes,
+                    "bounded": bounded,
+                }
+            )
+        return {
+            "committed_tokens": int(self.cur_pos),
+            "recoverability": contracts.get("infergen_recoverability"),
+            "truncatable": bool(contracts.get("truncatable", False)),
+            "bounded_state": all_bounded,
+            "retained_state_bytes": kv_bytes + rec_bytes,
+            "retained_kv_bytes": kv_bytes,
+            "retained_recurrent_bytes": rec_bytes,
+            "items": items,
+        }
 
     @staticmethod
     def _logits_to_f32(dev_array: Any) -> np.ndarray:

@@ -64,6 +64,21 @@ def compile_main(argv: list[str] | None = None) -> int:
         help="Enable LLVMGPU shared-memory reuse in vector distribution pipeline",
     )
     parser.add_argument(
+        "--last-token-only",
+        action="store_true",
+        help="Slice only the final prompt token before prefill lm_head to accelerate TTFT",
+    )
+    parser.add_argument(
+        "--no-decode-m1-specialization",
+        action="store_true",
+        help="Keep dynamic sequence length `?` in @decode instead of specializing seq_len=1",
+    )
+    parser.add_argument(
+        "--no-inplace-tied-state",
+        action="store_true",
+        help="Disable in-place `iree.abi.tied` buffer tying on state outputs",
+    )
+    parser.add_argument(
         "--iree-arg",
         action="append",
         default=[],
@@ -77,6 +92,9 @@ def compile_main(argv: list[str] | None = None) -> int:
         target_backend=args.backend,
         target_chip=args.target_chip,
         opt_level=args.opt_level,
+        specialize_decode_seq_len_one=not args.no_decode_m1_specialization,
+        tie_inplace_state_buffers=not args.no_inplace_tied_state,
+        last_token_logits_only=args.last_token_only,
         tuning_spec_path=args.tuning_spec,
         enable_default_tuning_specs=args.enable_default_tuning_specs,
         prefetch_num_stages=args.prefetch_num_stages,

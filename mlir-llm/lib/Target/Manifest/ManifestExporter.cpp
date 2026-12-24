@@ -24,32 +24,98 @@ static std::string typeToString(Type t) {
   return buf;
 }
 
+static void writeStateSpecFields(llvm::json::OStream &j, int32_t layerIdx,
+                                 Type t) {
+  j.attribute("layer_index", layerIdx);
+  if (auto kv = dyn_cast<KVCacheType>(t)) {
+    j.attribute("kind", "kv_cache");
+    j.attribute("mode", stringifyKVCacheMode(kv.getMode()));
+    j.attribute("heads", kv.getHeads());
+    j.attribute("head_dim", kv.getHeadDim());
+    j.attribute("dtype", typeToString(kv.getDtype()));
+    if (kv.getWindowSize())
+      j.attribute("window_size", *kv.getWindowSize());
+    if (kv.getKvLoraRank())
+      j.attribute("kv_lora_rank", *kv.getKvLoraRank());
+  } else if (auto rec = dyn_cast<RecurrentStateType>(t)) {
+    j.attribute("kind", "recurrent_state");
+    j.attribute("mode", stringifyRecurrentMode(rec.getMode()));
+    j.attributeArray("shape", [&] {
+      for (int64_t dim : rec.getShape())
+        j.value(dim);
+    });
+    j.attribute("dtype", typeToString(rec.getDtype()));
+  } else if (auto conv = dyn_cast<ConvStateType>(t)) {
+    j.attribute("kind", "conv_state");
+    j.attribute("kernel_size", conv.getKernelSize());
+    j.attribute("channels", conv.getChannels());
+    j.attribute("dtype", typeToString(conv.getDtype()));
+  }
+}
+
 static void writeStateEntry(llvm::json::OStream &j, int32_t layerIdx, Type t) {
+  j.object([&] { writeStateSpecFields(j, layerIdx, t); });
+}
+
+static bool isTruncatableState(Type t) {
+  if (auto kv = dyn_cast<KVCacheType>(t))
+    return !kv.getWindowSize().has_value() &&
+           kv.getMode() != KVCacheMode::SlidingWindow;
+  return false;
+}
+
+static void writeStateContractEntry(llvm::json::OStream &j, int32_t stateOrdinal,
+                                    int32_t layerIdx, Type t) {
   j.object([&] {
-    j.attribute("layer_index", layerIdx);
+    writeStateSpecFields(j, layerIdx, t);
+    j.attribute("state_id", "state_" + std::to_string(stateOrdinal));
     if (auto kv = dyn_cast<KVCacheType>(t)) {
-      j.attribute("kind", "kv_cache");
-      j.attribute("mode", stringifyKVCacheMode(kv.getMode()));
-      j.attribute("heads", kv.getHeads());
-      j.attribute("head_dim", kv.getHeadDim());
-      j.attribute("dtype", typeToString(kv.getDtype()));
-      if (kv.getWindowSize())
-        j.attribute("window_size", *kv.getWindowSize());
-      if (kv.getKvLoraRank())
-        j.attribute("kv_lora_rank", *kv.getKvLoraRank());
-    } else if (auto rec = dyn_cast<RecurrentStateType>(t)) {
-      j.attribute("kind", "recurrent_state");
-      j.attribute("mode", stringifyRecurrentMode(rec.getMode()));
-      j.attributeArray("shape", [&] {
-        for (int64_t dim : rec.getShape())
-          j.value(dim);
-      });
-      j.attribute("dtype", typeToString(rec.getDtype()));
+      bool windowed = kv.getWindowSize().has_value() ||
+                      kv.getMode() == KVCacheMode::SlidingWindow;
+      if (windowed) {
+        j.attribute("representation", "kv_ring_window");
+        j.attribute("retention", "window");
+        if (kv.getWindowSize())
+          j.attribute("retention_window", *kv.getWindowSize());
+        else
+          j.attribute("retention_window", "window");
+        j.attribute("recoverability", "snapshot_only");
+        j.attribute("infergen_recoverability", "length_bound");
+        j.attribute("truncatable", false);
+        j.attribute("truncate", "reject");
+        j.attribute("eviction_policy", "sliding_window_ring");
+        j.attribute("token_axis", 3);
+      } else {
+        j.attribute("representation", "kv_prefix");
+        j.attribute("retention", "prefix");
+        j.attribute("retention_window", "full_prefix");
+        j.attribute("recoverability", "any_prefix");
+        j.attribute("infergen_recoverability", "truncatable");
+        j.attribute("truncatable", true);
+        j.attribute("truncate", "slice_prefix");
+        j.attribute("eviction_policy", "none");
+        j.attribute("token_axis", 3);
+      }
     } else if (auto conv = dyn_cast<ConvStateType>(t)) {
-      j.attribute("kind", "conv_state");
-      j.attribute("kernel_size", conv.getKernelSize());
-      j.attribute("channels", conv.getChannels());
-      j.attribute("dtype", typeToString(conv.getDtype()));
+      j.attribute("representation", "conv_ring_window");
+      j.attribute("retention", "window");
+      j.attribute("retention_window", conv.getKernelSize());
+      j.attribute("recoverability", "snapshot_only");
+      j.attribute("infergen_recoverability", "length_bound");
+      j.attribute("truncatable", false);
+      j.attribute("truncate", "reject");
+      j.attribute("eviction_policy", "conv_shift_ring");
+      j.attribute("token_axis", nullptr);
+    } else {
+      j.attribute("representation", "recurrent");
+      j.attribute("retention", "fixed");
+      j.attribute("retention_window", 1);
+      j.attribute("recoverability", "snapshot_only");
+      j.attribute("infergen_recoverability", "length_bound");
+      j.attribute("truncatable", false);
+      j.attribute("truncate", "reject");
+      j.attribute("eviction_policy", "in_place_overwrite");
+      j.attribute("token_axis", nullptr);
     }
   });
 }
@@ -159,19 +225,64 @@ LogicalResult mlir::llm::exportLLMManifestToJSON(Operation *op,
       }
     });
 
-    // Per-layer heterogeneous state table derived from prefill stage layers
-    j.attributeArray("state_table", [&] {
-      if (prefillStage && !prefillStage.getBody().empty()) {
+    // Collect unique state handles (deduplicating cross-layer shared KV handles)
+    SmallVector<std::pair<int32_t, Type>> orderedStates;
+    if (prefillStage && !prefillStage.getBody().empty()) {
+      llvm::DenseMap<Value, int32_t> stateFirstLayer;
+      for (Operation &child : prefillStage.getBody().front()) {
+        auto layer = dyn_cast<LayerOp>(&child);
+        if (!layer)
+          continue;
+        for (Value inp : layer.getInputs()) {
+          if (isa<KVCacheType, RecurrentStateType, ConvStateType>(inp.getType()))
+            stateFirstLayer.try_emplace(inp, layer.getIndex());
+        }
+      }
+      bool addedFromArgs = false;
+      for (BlockArgument arg : prefillStage.getBody().front().getArguments()) {
+        if (isa<KVCacheType, RecurrentStateType, ConvStateType>(arg.getType())) {
+          auto it = stateFirstLayer.find(arg);
+          int32_t lidx = (it != stateFirstLayer.end()) ? it->second : 0;
+          orderedStates.emplace_back(lidx, arg.getType());
+          addedFromArgs = true;
+        }
+      }
+      if (!addedFromArgs) {
         for (Operation &child : prefillStage.getBody().front()) {
           auto layer = dyn_cast<LayerOp>(&child);
           if (!layer)
             continue;
           for (Type inputType : layer.getInputs().getTypes()) {
             if (isa<KVCacheType, RecurrentStateType, ConvStateType>(inputType))
-              writeStateEntry(j, layer.getIndex(), inputType);
+              orderedStates.emplace_back(layer.getIndex(), inputType);
           }
         }
       }
+    }
+
+    j.attributeArray("state_table", [&] {
+      for (const auto &entry : orderedStates)
+        writeStateEntry(j, entry.first, entry.second);
+    });
+
+    bool allTruncatable = true;
+    for (const auto &entry : orderedStates) {
+      if (!isTruncatableState(entry.second)) {
+        allTruncatable = false;
+        break;
+      }
+    }
+    j.attributeObject("state_contracts", [&] {
+      j.attribute("joint_recoverability",
+                  allTruncatable ? "any_prefix" : "snapshot_only");
+      j.attribute("infergen_recoverability",
+                  allTruncatable ? "truncatable" : "length_bound");
+      j.attribute("truncatable", allTruncatable);
+      j.attributeArray("states", [&] {
+        int32_t ord = 0;
+        for (const auto &entry : orderedStates)
+          writeStateContractEntry(j, ord++, entry.first, entry.second);
+      });
     });
   });
   os << "\n";
