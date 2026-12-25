@@ -236,6 +236,37 @@ class TestLoopRerollAndGDN(unittest.TestCase):
                     cur_ids = torch.cat([cur_ids, torch.tensor([[nxt]], dtype=torch.long)], dim=1)
             self.assertEqual(iree_gen, pt_gen)
 
+            iree_mlir_text = (exp_dir / "mini_gdn.iree.mlir").read_text(encoding="utf-8")
+            self.assertIn("func.func private @__gdn_step_m1_", iree_mlir_text)
+
+    def test_m1_decode_flattened_reshape_propagation(self) -> None:
+        from mlir_llm.backends.iree.lowering import _specialize_decode_stage_seq1
+
+        raw_args = [
+            "    %in_0 : !torch.vtensor<[1,?,16,128],bf16> {llm.port = #llm.port<hidden_states>}",
+        ]
+        raw_res = [
+            "    !torch.vtensor<[1,?,2048],bf16> {llm.port = #llm.port<hidden_states>}",
+        ]
+        body = [
+            '    %c_m1 = "torch.constant.int"() <{value = -1 : i64}> : () -> !torch.int',
+            '    %c_128 = "torch.constant.int"() <{value = 128 : i64}> : () -> !torch.int',
+            '    %sh = "torch.prim.ListConstruct"(%c_m1, %c_128) : (!torch.int, !torch.int) -> !torch.list<int>',
+            '    %flat = "torch.aten.reshape"(%in_0, %sh) : (!torch.vtensor<[1,?,16,128],bf16>, !torch.list<int>) -> !torch.vtensor<[?,128],bf16>',
+            '    %sq = "torch.aten.pow.Tensor_Scalar"(%flat, %c_128) : (!torch.vtensor<[?,128],bf16>, !torch.int) -> !torch.vtensor<[?,128],bf16>',
+            '    %mu = "torch.aten.mean.dim"(%sq, %sh, %c_m1, %c_m1) : (!torch.vtensor<[?,128],bf16>, !torch.list<int>, !torch.bool, !torch.none) -> !torch.vtensor<[?,1],bf16>',
+            '    %norm = "torch.aten.mul.Tensor"(%flat, %mu) : (!torch.vtensor<[?,128],bf16>, !torch.vtensor<[?,1],bf16>) -> !torch.vtensor<[?,128],bf16>',
+            '    %out = "torch.aten.reshape"(%norm, %sh) : (!torch.vtensor<[?,128],bf16>, !torch.list<int>) -> !torch.vtensor<[1,?,2048],bf16>',
+            "    llm.return %out : !torch.vtensor<[1,?,2048],bf16>",
+        ]
+        _, _, spec_body = _specialize_decode_stage_seq1(raw_args, raw_res, body)
+        joined = "\n".join(spec_body)
+        self.assertIn("-> !torch.vtensor<[16,128],bf16>", joined)
+        self.assertIn("-> !torch.vtensor<[16,1],bf16>", joined)
+        self.assertIn("(!torch.vtensor<[16,128],bf16>, !torch.vtensor<[16,1],bf16>) -> !torch.vtensor<[16,128],bf16>", joined)
+        self.assertIn("(!torch.vtensor<[16,128],bf16>, !torch.list<int>) -> !torch.vtensor<[1,1,2048],bf16>", joined)
+        self.assertNotIn("[1,128]", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
